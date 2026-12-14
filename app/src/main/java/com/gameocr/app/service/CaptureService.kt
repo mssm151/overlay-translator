@@ -337,6 +337,53 @@ class CaptureService : Service() {
     }
     private val captureLock = Mutex()
     private val screenshotLock = Mutex()
+
+    /**
+     * 一次拍照翻译的分段耗时。批次翻译/渲染可能是异步的，所以按 diagId 挂起，
+     * 在翻译批次结束时输出一条 PipelinePerf 汇总日志。只记录时间，不影响控制流。
+     */
+    private class PipelinePerfTiming(
+        val diagId: Long,
+        val startedAtMs: Long = SystemClock.elapsedRealtime(),
+    ) {
+        var captureMs = -1L
+        var preprocessMs = -1L
+        var ocrMs = 0L
+        var postOcrMs = -1L
+        var translateMs = -1L
+        var renderMs = 0L
+        var translationStarted = false
+        var logged = false
+        var engine: String? = null
+        var blockCount = 0
+        var sourceChars = 0
+        var outputChars = 0
+    }
+
+    private val pipelinePerf = java.util.concurrent.ConcurrentHashMap<Long, PipelinePerfTiming>()
+
+    private fun beginPipelinePerf(diagId: Long): PipelinePerfTiming {
+        // 异步渲染批次极端情况下可能堆积；保留最近 8 个，避免无界增长。
+        if (pipelinePerf.size >= 8) pipelinePerf.clear()
+        return PipelinePerfTiming(diagId).also { pipelinePerf[diagId] = it }
+    }
+
+    private fun pipelinePerfFor(diagId: Long?): PipelinePerfTiming? =
+        diagId?.let(pipelinePerf::get)
+
+    private fun logPipelinePerf(timing: PipelinePerfTiming?) {
+        if (timing == null || timing.logged) return
+        timing.logged = true
+        pipelinePerf.remove(timing.diagId)
+        val totalMs = (SystemClock.elapsedRealtime() - timing.startedAtMs).coerceAtLeast(0L)
+        val message = "diag=${timing.diagId} captureMs=${timing.captureMs} " +
+            "preprocessMs=${timing.preprocessMs} ocrMs=${timing.ocrMs} " +
+            "postOcrMs=${timing.postOcrMs} translateMs=${timing.translateMs} " +
+            "renderMs=${timing.renderMs} totalMs=$totalMs engine=${timing.engine ?: "?"} " +
+            "blocks=${timing.blockCount} chars=${timing.sourceChars}->${timing.outputChars}"
+        Timber.tag("PipelinePerf").i(message)
+        logRepository.info(LogRepository.Category.OCR, "[PipelinePerf] $message")
+    }
     private val translationVisualDebugStore by lazy {
         TranslationVisualDebugStore.forContext(this)
     }
@@ -745,6 +792,12 @@ class CaptureService : Service() {
         ocrWarmupJob?.cancel()
         ocrWarmupJob = scope.launch {
             val settings = settingsRepository.get()
+            if (settings.ocrEngine == com.gameocr.app.data.OcrEngineKind.PADDLE_ONNX) {
+                // GPU delegate 首次编译很慢，提前在后台完成；CPU 路径无需额外预热。
+                runCatching { paddleOcrEngine.prewarmAccelerator() }
+                    .onFailure { Timber.w(it, "PaddleOCR GPU background prewarm failed") }
+                return@launch
+            }
             val modelInstalled = mangaOcrModelInstaller.checkInstalled() != null
             if (!MangaOcrStartupPolicy.shouldPrewarm(settings.ocrEngine, modelInstalled)) {
                 Timber.tag("MangaOcrPerf").i(
@@ -880,11 +933,9 @@ class CaptureService : Service() {
             Timber.i("Skip manual trigger because capture is already running")
             return
         }
-        // Give immediate feedback, but remove every app overlay before MediaProjection
-        // captures the frame. The floating button and loading indicator return only
-        // after the screenshot bitmap has been acquired.
+        // Remove every app overlay before MediaProjection captures the frame. The floating button
+        // and loading indicator appear right after the screenshot bitmap has been acquired.
         scope.launch {
-            mainScope.async { overlay?.showLoadingHint() }.await()
             prepareCleanCaptureFrame(hideFloatingButton = true)
             captureOnce(
                 showLoadingAfterScreenshot = true,
@@ -2346,6 +2397,7 @@ class CaptureService : Service() {
     }
 
     private suspend fun provideLoopCaptureFeedback(settings: Settings, captureId: Long) {
+        if (!loopMode || !settings.loopCaptureVibrationEnabled) return
         withContext(Dispatchers.Main.immediate) {
             if (loopCaptureFeedback.accept(settings.loopCaptureVibrationEnabled, loopMode, captureId)) {
                 floatingButton?.performCaptureHapticFeedback()
@@ -2971,6 +3023,7 @@ class CaptureService : Service() {
             return
         }
         val diagId = captureSequence.incrementAndGet()
+        val perfTiming = beginPipelinePerf(diagId)
         var captureAttemptStarted = false
         var captureChromeRestored = false
         var floatingButtonHiddenForCapture = false
@@ -3084,7 +3137,10 @@ class CaptureService : Service() {
                 )
                 captureChromeChanged = captureChromeChanged || floatingWindowPreparation.hidden
                 if (captureChromeChanged) delay(CAPTURE_CHROME_SETTLE_MS)
+                val captureStartedAtMs = SystemClock.elapsedRealtime()
                 full = captureScreenshotWithTiming(shotter, diagId)
+                perfTiming.captureMs =
+                    (SystemClock.elapsedRealtime() - captureStartedAtMs).coerceAtLeast(0L)
                 restoreCaptureRegionBorderAfterCapture()
                 restoreFloatingButtonAfterCapture()
                 restoreFloatingWindowAfterCapture(floatingWindowPreparation)
@@ -3124,7 +3180,11 @@ class CaptureService : Service() {
             )
             logCaptureGeometry(diagId, "fullScreen", full)
             logBlankLikeFrame(diagId, "screenshot", fullStats)
-            applyOverlayConfig(settings, syncFloatingWindowLock = false)
+            // Apply overlay config asynchronously so Dispatchers.Main redraws never stall OCR start;
+            // joined right before any overlay rendering path.
+            val overlayConfigJob = scope.launch {
+                applyOverlayConfig(settings, syncFloatingWindowLock = false)
+            }
             logVerticalSettings(diagId, settings, screenNow.width, screenNow.height)
 
             val region = settings.captureRegion
@@ -3218,6 +3278,7 @@ class CaptureService : Service() {
                                     diagId,
                                 )
                                 workBitmap.recycle()
+                                overlayConfigJob.join()
                                 deliverStableLoopBlocks(
                                     diagId = diagId,
                                     blocks = pending.blocks,
@@ -3256,6 +3317,7 @@ class CaptureService : Service() {
                                         diagId,
                                     )
                                     workBitmap.recycle()
+                                    overlayConfigJob.join()
                                     deliverStableLoopBlocks(
                                         diagId = diagId,
                                         blocks = finalBlocks,
@@ -3372,6 +3434,7 @@ class CaptureService : Service() {
                     "renderMode=${settings.renderMode.name}"
             )
             val ocrStartedAt = System.currentTimeMillis()
+            val ocrStageStartedAtMs = SystemClock.elapsedRealtime()
             if (!isEndToEnd && settings.sourcePreservationEnabled) {
                 // Usage history and glossary reads take ~1 s and do not depend on OCR output.
                 sourcePreservationLookup = scope.async(Dispatchers.IO) {
@@ -3379,6 +3442,12 @@ class CaptureService : Service() {
                 }
             }
             if (isEndToEnd) {
+                perfTiming.preprocessMs =
+                    (SystemClock.elapsedRealtime() - ocrStageStartedAtMs).coerceAtLeast(0L)
+                perfTiming.engine = settings.translatorEngine.name
+                // 端到端引擎把 OCR 与翻译合并成一次调用，只能记总时长。
+                perfTiming.translationStarted = true
+                val endToEndStartedAtMs = SystemClock.elapsedRealtime()
                 val translatedBlocks = try {
                     translator.ocrAndTranslate(workBitmap, settings)
                 } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -3443,6 +3512,13 @@ class CaptureService : Service() {
                     )
                     return
                 }
+                perfTiming.ocrMs =
+                    (SystemClock.elapsedRealtime() - endToEndStartedAtMs).coerceAtLeast(0L)
+                perfTiming.blockCount = translatedBlocks.size
+                perfTiming.sourceChars = translatedBlocks.sumOf { (block, _) -> block.text.length }
+                perfTiming.outputChars = translatedBlocks.sumOf { (_, dst) -> dst.length }
+                val renderStartedAtMs = SystemClock.elapsedRealtime()
+                overlayConfigJob.join()
                 renderTranslatedBlocks(
                     translatedBlocks,
                     settings,
@@ -3450,6 +3526,9 @@ class CaptureService : Service() {
                     translationElapsedMs = elapsedSince(ocrStartedAt),
                     adaptiveStyles = adaptiveStyles,
                 )
+                perfTiming.renderMs +=
+                    (SystemClock.elapsedRealtime() - renderStartedAtMs).coerceAtLeast(0L)
+                logPipelinePerf(perfTiming)
                 return
             }
 
@@ -3485,7 +3564,11 @@ class CaptureService : Service() {
             // 第一次 OCR：用用户在 settings 选的引擎跑
             var effectiveEngine = settings.ocrEngine
             var orientationHint: OrientationResult? = null
-            val hasMangaOcr = mangaOcrModelInstaller.checkInstalled() != null
+            val hasMangaOcr = if (settings.textOrientationAutoDetect) {
+                mangaOcrModelInstaller.checkInstalled() != null
+            } else {
+                effectiveEngine == OcrEngineKind.MANGA_OCR_JA
+            }
             val baiduConfigured = settings.baiduOcrApiKey.isNotBlank() &&
                 settings.baiduOcrSecretKey.isNotBlank()
             logVerticalDiag(
@@ -3553,6 +3636,10 @@ class CaptureService : Service() {
             )
             var preprocessed: Bitmap = BitmapPreprocessor.apply(ocrBitmap, firstPreprocess)
             logVerticalDiag(diagId, "preprocessed=${preprocessed.width}x${preprocessed.height}")
+            perfTiming.preprocessMs =
+                (SystemClock.elapsedRealtime() - ocrStageStartedAtMs).coerceAtLeast(0L)
+            perfTiming.engine = effectiveEngine.name
+            val firstOcrStartedAtMs = SystemClock.elapsedRealtime()
             val firstBlocks = try {
                 ocrEngine.recognize(preprocessed, effectiveEngine, settings)
             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -3580,6 +3667,9 @@ class CaptureService : Service() {
                 if (ocrBitmap !== workBitmap) ocrBitmap.recycle()
                 workBitmap.recycle()
                 return
+            } finally {
+                perfTiming.ocrMs +=
+                    (SystemClock.elapsedRealtime() - firstOcrStartedAtMs).coerceAtLeast(0L)
             }
             logVerticalBlocks(diagId, "firstBlocks engine=${effectiveEngine.name}", firstBlocks)
             val firstPassNonWhitespaceChars = firstBlocks.sumOf { block ->
@@ -3754,6 +3844,8 @@ class CaptureService : Service() {
                                 "needsRaw=${rerunEngine.needsRawBitmap}"
                         )
                         preprocessed = BitmapPreprocessor.apply(ocrBitmap, rerunPreprocess)
+                        perfTiming.engine = rerunEngine.name
+                        val rerunOcrStartedAtMs = SystemClock.elapsedRealtime()
                         val rerunBlocks = try {
                             ocrEngine.recognize(preprocessed, rerunEngine, settings)
                         } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -3772,7 +3864,11 @@ class CaptureService : Service() {
                             logOcrInfo(
                                 "[orient] 重跑 ${rerunEngine.name} 失败 (${shortError(t)})，沿用 ${effectiveEngine.name} 原结果"
                             )
+                            perfTiming.engine = effectiveEngine.name
                             null
+                        } finally {
+                            perfTiming.ocrMs +=
+                                (SystemClock.elapsedRealtime() - rerunOcrStartedAtMs).coerceAtLeast(0L)
                         }
                         if (rerunBlocks != null) {
                             logVerticalBlocks(diagId, "rerunBlocks engine=${rerunEngine.name}", rerunBlocks)
@@ -4100,6 +4196,7 @@ class CaptureService : Service() {
             if (redBoxActive && !debugShouldTranslate) {
                 logVerticalDiag(diagId, "render OCR debug boxes without translation")
                 workBitmap.recycle()
+                overlayConfigJob.join()
                 withContext(Dispatchers.Main) {
                     overlay?.showBlocks(
                         blocks.map { it to "" },
@@ -4157,6 +4254,10 @@ class CaptureService : Service() {
                     "preservationMs=$preservationMs visualMs=$visualMs " +
                     "stylesMs=${SystemClock.elapsedRealtime() - stylesStartedAt}",
             )
+            perfTiming.postOcrMs =
+                (SystemClock.elapsedRealtime() - postOcrStartedAt).coerceAtLeast(0L)
+            perfTiming.blockCount = translationBlocks.size
+            perfTiming.sourceChars = translationBlocks.sumOf { it.text.length }
             workBitmap.recycle()
             ensureCurrentSettledPage(settledPageRevision)
             if (translationBlocks.isEmpty()) {
@@ -4220,6 +4321,7 @@ class CaptureService : Service() {
                         "rotation=$contentRotationDegrees"
                 )
             }
+            overlayConfigJob.join()
             when {
                 redBoxActive -> renderBlocks(
                     translationBlocks,
@@ -4258,6 +4360,8 @@ class CaptureService : Service() {
                     logVerticalDiag(diagId, "loading retained until translation batch finishes")
                 }
             }
+            // 没有进入翻译（空结果、红框调试、错误提前返回）时也输出分段，便于定位卡在哪一步。
+            if (!perfTiming.translationStarted) logPipelinePerf(perfTiming)
             activeCaptureDisplayRegion = null
             captureLock.unlock()
         }
@@ -4826,6 +4930,19 @@ class CaptureService : Service() {
                     )
                 }
             },
+            renderBatch = { items ->
+                waitingBlocksShown.await()
+                withContext(Dispatchers.Main) {
+                    items.forEach { item ->
+                        updateTranslationUnit(
+                            unit = item.unit,
+                            translatedText = item.translatedText,
+                            phase = item.phase,
+                            translationBatchId = diagId,
+                        )
+                    }
+                }
+            },
             publishFailure = { pendingIndexes, error ->
                 waitingBlocksShown.await()
                 withContext(Dispatchers.Main) {
@@ -4864,6 +4981,14 @@ class CaptureService : Service() {
         )
     }
 
+    private data class RenderedUnitBatchItem(
+        val index: Int,
+        val unit: PageTranslationUnit,
+        val translatedText: String,
+        val failed: Boolean,
+        val phase: AdaptiveTextLayoutPhase,
+    )
+
     private suspend fun launchPageTranslationExecution(
         pagePlan: PageTranslationPlan,
         diagId: Long?,
@@ -4876,11 +5001,13 @@ class CaptureService : Service() {
             Boolean,
             AdaptiveTextLayoutPhase,
         ) -> Unit,
+        renderBatch: (suspend (List<RenderedUnitBatchItem>) -> Unit)? = null,
         publishFailure: suspend (List<Int>, Throwable) -> Unit,
         onAccepted: (Int, PageTranslationUnit, String) -> Unit = { _, _, _ -> },
         onFinished: suspend (Boolean) -> Unit = {},
     ) {
         val translationUnits = pagePlan.units
+        pipelinePerfFor(diagId)?.translationStarted = true
         val contextualSettings = pagePlan.contextualSettings
         val successfulUnitTranslations = java.util.concurrent.ConcurrentHashMap<Int, String>()
         fun normalizeOutput(text: String): String =
@@ -4894,7 +5021,12 @@ class CaptureService : Service() {
                 pagePlan.reusedTranslationsByIndex.forEach { (index, translatedText) ->
                     val unit = translationUnits.getOrNull(index) ?: return@forEach
                     val normalizedText = normalizeOutput(translatedText)
+                    val renderStartedAtMs = SystemClock.elapsedRealtime()
                     render(index, unit, normalizedText, false, AdaptiveTextLayoutPhase.FINAL)
+                    pipelinePerfFor(diagId)?.let { perf ->
+                        perf.renderMs = perf.renderMs +
+                            (SystemClock.elapsedRealtime() - renderStartedAtMs).coerceAtLeast(0L)
+                    }
                     successfulUnitTranslations[index] = normalizedText
                     onAccepted(index, unit, normalizedText)
                 }
@@ -4928,18 +5060,49 @@ class CaptureService : Service() {
                                 onAccepted(index, unit, normalizedText)
                             }
                         },
+                        renderBatch = renderBatch?.let { batchRenderer ->
+                            { pendingItems ->
+                                val mapped = pendingItems.map { item ->
+                                    val index = pendingIndexes[item.index]
+                                    RenderedUnitBatchItem(
+                                        index = index,
+                                        unit = item.unit,
+                                        translatedText = normalizeOutput(item.translatedText),
+                                        failed = item.failed,
+                                        phase = AdaptiveTextLayoutPhase.FINAL,
+                                    )
+                                }
+                                batchRenderer(mapped)
+                                mapped.forEach { item ->
+                                    if (!item.failed) {
+                                        successfulUnitTranslations[item.index] = item.translatedText
+                                        onAccepted(item.index, item.unit, item.translatedText)
+                                    }
+                                }
+                            }
+                        },
                         publishFailure = { failedPendingIndexes, error ->
                             publishFailure(failedPendingIndexes.mapNotNull(pendingIndexes::getOrNull), error)
                         },
                     )
                 } else if (pendingUnits.isNotEmpty()) {
+                    val individualStartedAtMs = SystemClock.elapsedRealtime()
                     val translated = translatePageIndividually(
                         translationUnits = pendingUnits,
                         settings = contextualSettings,
                         diagId = diagId,
                     ) { pendingIndex, unit, partial, phase ->
                         val index = pendingIndexes[pendingIndex]
+                        val renderStartedAtMs = SystemClock.elapsedRealtime()
                         render(index, unit, normalizeOutput(partial), false, phase)
+                        pipelinePerfFor(diagId)?.let { perf ->
+                            perf.renderMs = perf.renderMs +
+                                (SystemClock.elapsedRealtime() - renderStartedAtMs).coerceAtLeast(0L)
+                        }
+                    }
+                    pipelinePerfFor(diagId)?.let { perf ->
+                        perf.translateMs =
+                            (SystemClock.elapsedRealtime() - individualStartedAtMs).coerceAtLeast(0L)
                     }
                     translated.forEach { (pendingIndex, text) ->
                         val index = pendingIndexes[pendingIndex]
@@ -4959,6 +5122,7 @@ class CaptureService : Service() {
                 )
                 completed = true
             } finally {
+                logPipelinePerf(pipelinePerfFor(diagId))
                 onFinished(completed)
                 finishLoopTranslation(diagId, loopSession)
             }
@@ -5311,9 +5475,12 @@ class CaptureService : Service() {
             Long,
             String,
         ) -> Unit,
+        renderBatch: (suspend (List<RenderedUnitBatchItem>) -> Unit)? = null,
         publishFailure: suspend (List<Int>, Throwable) -> Unit,
     ) = coroutineScope {
         val sources = translationUnits.map { it.sourceText }
+        val perf = pipelinePerfFor(diagId)
+        perf?.translationStarted = true
         prepare(sources)
         ensureCurrentTranslationBatch(diagId)
         suspend fun emit(
@@ -5339,7 +5506,10 @@ class CaptureService : Service() {
                         "failed=${display.failed} ${display.text.toDiagText()}"
                 )
             }
+            val renderStartedAtMs = SystemClock.elapsedRealtime()
             render(index, unit, display.text, display.failed, elapsedMs, phase)
+            perf?.renderMs =
+                (perf.renderMs + (SystemClock.elapsedRealtime() - renderStartedAtMs).coerceAtLeast(0L))
             ensureCurrentTranslationBatch(diagId)
             if (display.failed) {
                 logRepository.warn(
@@ -5354,6 +5524,70 @@ class CaptureService : Service() {
                     display.text,
                     elapsedMs = elapsedMs,
                 )
+            }
+        }
+        suspend fun emitBatch(
+            batch: List<Triple<Int, String?, Long>>,
+            phase: String,
+        ) {
+            if (batch.isEmpty()) return
+            if (renderBatch == null || batch.size == 1) {
+                batch.forEach { (idx, out, elapsedMs) ->
+                    emit(idx, translationUnits[idx], out, elapsedMs, phase)
+                }
+                return
+            }
+            ensureCurrentTranslationBatch(diagId)
+            val resolvedItems = ArrayList<Triple<RenderedUnitBatchItem, String, Long>>(batch.size)
+            for ((index, initialOutput, elapsedMs) in batch) {
+                val unit = translationUnits[index]
+                val display = resolveTranslationOutput(
+                    initialOutput = initialOutput,
+                    source = unit.sourceText,
+                    settings = settings,
+                    diagId = diagId,
+                    label = "pageBatch#${index + 1}",
+                )
+                diagId?.let { id ->
+                    logVerticalDiag(
+                        id,
+                        "pageBatch dst#${index + 1} phase=$phase " +
+                            "failed=${display.failed} ${display.text.toDiagText()}"
+                    )
+                }
+                resolvedItems += Triple(
+                    RenderedUnitBatchItem(
+                        index = index,
+                        unit = unit,
+                        translatedText = display.text,
+                        failed = display.failed,
+                        phase = AdaptiveTextLayoutPhase.FINAL,
+                    ),
+                    unit.sourceText,
+                    elapsedMs,
+                )
+            }
+            ensureCurrentTranslationBatch(diagId)
+            val renderStartedAtMs = SystemClock.elapsedRealtime()
+            renderBatch(resolvedItems.map { it.first })
+            perf?.renderMs =
+                (perf.renderMs + (SystemClock.elapsedRealtime() - renderStartedAtMs).coerceAtLeast(0L))
+            ensureCurrentTranslationBatch(diagId)
+            for ((item, sourceText, elapsedMs) in resolvedItems) {
+                if (item.failed) {
+                    logRepository.warn(
+                        LogRepository.Category.TRANSLATE,
+                        getString(R.string.log_msg_translate_failed_format, settings.translatorEngine.name),
+                        elapsedMs = elapsedMs,
+                    )
+                } else {
+                    logRepository.pair(
+                        LogRepository.Category.TRANSLATE,
+                        sourceText,
+                        item.translatedText,
+                        elapsedMs = elapsedMs,
+                    )
+                }
             }
         }
         diagId?.let {
@@ -5371,30 +5605,38 @@ class CaptureService : Service() {
         val updates = Channel<BatchTranslationUpdate>(capacity = Channel.UNLIMITED)
         val progress = BatchTranslationProgressState(translationUnits.size)
         val consumer = launch {
-            for (update in updates) {
-                if (!progress.accept(update.index)) {
-                    diagId?.let {
-                        logVerticalDiag(
-                            it,
-                            "pageBatch incremental ignored index=${update.index} " +
-                                "duplicate=${progress.isEmitted(update.index)}"
-                        )
-                    }
-                    continue
+            for (first in updates) {
+                val ready = ArrayList<BatchTranslationUpdate>(translationUnits.size)
+                ready += first
+                while (true) {
+                    val next = updates.tryReceive().getOrNull() ?: break
+                    ready += next
                 }
-                emit(
-                    update.index,
-                    translationUnits[update.index],
-                    update.text,
-                    TranslationLogElapsedPolicy.resolve(
-                        developerOptionsEnabled = settings.developerOptionsEnabled,
-                        batchCumulativeCompletionTimeEnabled =
-                            settings.batchCumulativeCompletionTimeEnabled,
-                        itemElapsedMs = update.elapsedMs,
-                        batchElapsedMs = elapsedSince(translateStartedAt),
-                    ),
-                    "incremental",
-                )
+                val acceptedBatch = ArrayList<Triple<Int, String?, Long>>(ready.size)
+                for (update in ready) {
+                    if (!progress.accept(update.index)) {
+                        diagId?.let {
+                            logVerticalDiag(
+                                it,
+                                "pageBatch incremental ignored index=${update.index} " +
+                                    "duplicate=${progress.isEmitted(update.index)}"
+                            )
+                        }
+                        continue
+                    }
+                    acceptedBatch += Triple(
+                        update.index,
+                        update.text,
+                        TranslationLogElapsedPolicy.resolve(
+                            developerOptionsEnabled = settings.developerOptionsEnabled,
+                            batchCumulativeCompletionTimeEnabled =
+                                settings.batchCumulativeCompletionTimeEnabled,
+                            itemElapsedMs = update.elapsedMs,
+                            batchElapsedMs = elapsedSince(translateStartedAt),
+                        ),
+                    )
+                }
+                emitBatch(acceptedBatch, "incremental")
             }
         }
         val translated = try {
@@ -5432,6 +5674,8 @@ class CaptureService : Service() {
         } finally {
             updates.close()
         }
+        perf?.translateMs =
+            (SystemClock.elapsedRealtime() - translatePerformanceStartedAt).coerceAtLeast(0L)
         consumer.join()
         val translateElapsedMs = elapsedSince(translateStartedAt)
         val translatePerformanceElapsedMs =
@@ -5445,22 +5689,26 @@ class CaptureService : Service() {
             ),
             elapsedMs = translatePerformanceElapsedMs,
         )
-        translationUnits.forEachIndexed { idx, unit ->
-            if (progress.isEmitted(idx)) return@forEachIndexed
-            emit(
-                idx,
-                unit,
-                translated.getOrNull(idx),
-                TranslationLogElapsedPolicy.resolve(
-                    developerOptionsEnabled = settings.developerOptionsEnabled,
-                    batchCumulativeCompletionTimeEnabled =
-                        settings.batchCumulativeCompletionTimeEnabled,
-                    itemElapsedMs = null,
-                    batchElapsedMs = translateElapsedMs,
-                ),
-                "final",
-            )
+        val remainingBatch = translationUnits.indices
+            .filterNot(progress::isEmitted)
+            .map { idx ->
+                Triple(
+                    idx,
+                    translated.getOrNull(idx),
+                    TranslationLogElapsedPolicy.resolve(
+                        developerOptionsEnabled = settings.developerOptionsEnabled,
+                        batchCumulativeCompletionTimeEnabled =
+                            settings.batchCumulativeCompletionTimeEnabled,
+                        itemElapsedMs = null,
+                        batchElapsedMs = translateElapsedMs,
+                    ),
+                )
+            }
+        emitBatch(remainingBatch, "final")
+        perf?.outputChars = translationUnits.indices.sumOf { index ->
+            translated.getOrNull(index)?.length ?: 0
         }
+        logPipelinePerf(perf)
     }
 
     private fun updateTranslationUnit(
@@ -6256,7 +6504,7 @@ class CaptureService : Service() {
         const val EXTRA_RESULT_DATA = "extra_result_data"
         const val EXTRA_USE_SHIZUKU = "extra_use_shizuku"
         const val EXTRA_CAPTURE_BACKEND = "extra_capture_backend"
-        private const val CAPTURE_CHROME_SETTLE_MS = 80L
+        private const val CAPTURE_CHROME_SETTLE_MS = 48L
         private const val INPUT_TRANSLATION_GUIDE_DELAY_MS = 250L
 
         fun stopIntent(context: Context): Intent =

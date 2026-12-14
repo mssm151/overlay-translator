@@ -17,34 +17,17 @@ internal object MangaPanelGroupingPolicy {
         val minimumRun = maxOf(24, minOf(width, height) / 10)
         val edgeRadius = maxOf(2, minOf(width, height) / 150)
         val output = mutableListOf<Separator>()
-        val luminances = ByteArray(argb.size) { i -> (((argb[i] ushr 16 and 255) * 299 +
-            (argb[i] ushr 8 and 255) * 587 + (argb[i] and 255) * 114) / 1000).toByte() }
-        for (vertical in listOf(true, false)) {
-            val lanes = if (vertical) width else height
-            val length = if (vertical) height else width
-            val flags = scanFlags(width, height, luminances, vertical, edgeRadius)
-            fun index(lane: Int, position: Int) = if (vertical) position * width + lane else lane * width + position
-            for (lane in 1 until lanes - 1) {
-                // Collapse adjacent dark lanes to the frame's leading edge.
-                var position = 0
-                while (position < length) {
-                    fun dark(position: Int) = flags[index(lane, position)].toInt() and 1 != 0
-                    if (!dark(position)) { position++; continue }
-                    val start = position
-                    var lightBefore = 0; var lightAfter = 0
-                    while (position < length && dark(position)) {
-                        val pixelFlags = flags[index(lane, position)].toInt()
-                        if (pixelFlags and 2 != 0) lightBefore++
-                        if (pixelFlags and 4 != 0) lightAfter++
-                        position++
-                    }
-                    val run = position - start
-                    if (run >= minimumRun && maxOf(lightBefore, lightAfter) >= run * 0.80f) {
-                        output += Separator(vertical, lane, start, position)
-                    }
-                }
-            }
+        val size = argb.size
+        val luminances = ByteArray(size)
+        var idx = 0
+        while (idx < size) {
+            val c = argb[idx]
+            luminances[idx] = (((c ushr 16 and 255) * 299 +
+                (c ushr 8 and 255) * 587 + (c and 255) * 114) / 1000).toByte()
+            idx++
         }
+        scanVerticalSeparators(width, height, luminances, edgeRadius, minimumRun, output)
+        scanHorizontalSeparators(width, height, luminances, edgeRadius, minimumRun, output)
         val merged = mutableListOf<Separator>()
         output.sortedWith(compareBy({ it.vertical }, { it.lane }, { it.start })).forEach { line ->
             val previous = merged.lastOrNull()
@@ -56,38 +39,154 @@ internal object MangaPanelGroupingPolicy {
         return merged
     }
 
-    /** Precompute the original three-lane dark test and bright-side existence tests exactly. */
-    private fun scanFlags(width: Int, height: Int, luminances: ByteArray,
-                          vertical: Boolean, radius: Int): ByteArray {
-        val flags = ByteArray(luminances.size)
-        val lanes = if (vertical) width else height
-        if (lanes < 3) return flags
-        val length = if (vertical) height else width
-        val stride = if (vertical) 1 else width
-        fun luma(index: Int) = luminances[index].toInt() and 255
-        for (position in 0 until length) {
-            val base = if (vertical) position * width else position
-            var before = if (luma(base) >= 225) 1 else 0
+    /**
+     * Single row-major pass for vertical separators (lanes = columns `1 until width - 1`),
+     * maintaining per-column active dark runs with zero full-frame flags allocation or column striding.
+     */
+    private fun scanVerticalSeparators(
+        width: Int,
+        height: Int,
+        luminances: ByteArray,
+        radius: Int,
+        minimumRun: Int,
+        output: MutableList<Separator>,
+    ) {
+        if (width < 3) return
+        val runStart = IntArray(width) { -1 }
+        val runLightBefore = IntArray(width)
+        val runLightAfter = IntArray(width)
+        val lastLane = width - 1
+        for (y in 0 until height) {
+            val base = y * width
+            var before = if ((luminances[base].toInt() and 255) >= 225) 1 else 0
             var after = 0
-            for (neighbor in 2..minOf(lanes - 1, 1 + radius)) {
-                if (luma(base + neighbor * stride) >= 225) after++
+            val initEnd = minOf(lastLane, 1 + radius)
+            var n = 2
+            while (n <= initEnd) {
+                if ((luminances[base + n].toInt() and 255) >= 225) after++
+                n++
             }
-            for (lane in 1 until lanes - 1) {
-                val index = base + lane * stride
-                var bits = if (luma(index - stride) < 110 || luma(index) < 110 ||
-                    luma(index + stride) < 110) 1 else 0
-                if (before > 0) bits = bits or 2
-                if (after > 0) bits = bits or 4
-                flags[index] = bits.toByte()
-                if (luma(index) >= 225) before++
-                val removed = lane - radius
-                if (removed >= 0 && luma(base + removed * stride) >= 225) before--
-                if (luma(index + stride) >= 225) after--
-                val added = lane + radius + 1
-                if (added < lanes && luma(base + added * stride) >= 225) after++
+            var x = 1
+            while (x < lastLane) {
+                val p = base + x
+                val lPrev = luminances[p - 1].toInt() and 255
+                val lCurr = luminances[p].toInt() and 255
+                val lNext = luminances[p + 1].toInt() and 255
+                if (lPrev < 110 || lCurr < 110 || lNext < 110) {
+                    if (runStart[x] < 0) {
+                        runStart[x] = y
+                        runLightBefore[x] = 0
+                        runLightAfter[x] = 0
+                    }
+                    if (before > 0) runLightBefore[x]++
+                    if (after > 0) runLightAfter[x]++
+                } else {
+                    val start = runStart[x]
+                    if (start >= 0) {
+                        val run = y - start
+                        if (run >= minimumRun && maxOf(runLightBefore[x], runLightAfter[x]) >= run * 0.80f) {
+                            output += Separator(true, x, start, y)
+                        }
+                        runStart[x] = -1
+                    }
+                }
+                if (lCurr >= 225) before++
+                val removed = x - radius
+                if (removed >= 0 && (luminances[base + removed].toInt() and 255) >= 225) before--
+                if (lNext >= 225) after--
+                val added = x + radius + 1
+                if (added < width && (luminances[base + added].toInt() and 255) >= 225) after++
+                x++
             }
         }
-        return flags
+        var x = 1
+        while (x < lastLane) {
+            val start = runStart[x]
+            if (start >= 0) {
+                val run = height - start
+                if (run >= minimumRun && maxOf(runLightBefore[x], runLightAfter[x]) >= run * 0.80f) {
+                    output += Separator(true, x, start, height)
+                }
+            }
+            x++
+        }
+    }
+
+    /**
+     * Single row-major pass for horizontal separators (lanes = rows `1 until height - 1`),
+     * using rolling per-column bright counts so all luminance reads stay strictly sequential.
+     */
+    private fun scanHorizontalSeparators(
+        width: Int,
+        height: Int,
+        luminances: ByteArray,
+        radius: Int,
+        minimumRun: Int,
+        output: MutableList<Separator>,
+    ) {
+        if (height < 3) return
+        val beforeCount = IntArray(width)
+        val afterCount = IntArray(width)
+        var x = 0
+        while (x < width) {
+            if ((luminances[x].toInt() and 255) >= 225) beforeCount[x] = 1
+            x++
+        }
+        val initEndY = minOf(height - 1, 1 + radius)
+        for (ny in 2..initEndY) {
+            val rowBase = ny * width
+            x = 0
+            while (x < width) {
+                if ((luminances[rowBase + x].toInt() and 255) >= 225) afterCount[x]++
+                x++
+            }
+        }
+        val lastRow = height - 1
+        for (y in 1 until lastRow) {
+            val prevBase = (y - 1) * width
+            val currBase = y * width
+            val nextBase = (y + 1) * width
+            val removedY = y - radius
+            val removedBase = if (removedY >= 0) removedY * width else -1
+            val addedY = y + radius + 1
+            val addedBase = if (addedY < height) addedY * width else -1
+
+            var runStart = -1
+            var lightBefore = 0
+            var lightAfter = 0
+            x = 0
+            while (x < width) {
+                val lPrev = luminances[prevBase + x].toInt() and 255
+                val lCurr = luminances[currBase + x].toInt() and 255
+                val lNext = luminances[nextBase + x].toInt() and 255
+                if (lPrev < 110 || lCurr < 110 || lNext < 110) {
+                    if (runStart < 0) {
+                        runStart = x
+                        lightBefore = 0
+                        lightAfter = 0
+                    }
+                    if (beforeCount[x] > 0) lightBefore++
+                    if (afterCount[x] > 0) lightAfter++
+                } else if (runStart >= 0) {
+                    val run = x - runStart
+                    if (run >= minimumRun && maxOf(lightBefore, lightAfter) >= run * 0.80f) {
+                        output += Separator(false, y, runStart, x)
+                    }
+                    runStart = -1
+                }
+                if (lCurr >= 225) beforeCount[x]++
+                if (removedBase >= 0 && (luminances[removedBase + x].toInt() and 255) >= 225) beforeCount[x]--
+                if (lNext >= 225) afterCount[x]--
+                if (addedBase >= 0 && (luminances[addedBase + x].toInt() and 255) >= 225) afterCount[x]++
+                x++
+            }
+            if (runStart >= 0) {
+                val run = width - runStart
+                if (run >= minimumRun && maxOf(lightBefore, lightAfter) >= run * 0.80f) {
+                    output += Separator(false, y, runStart, width)
+                }
+            }
+        }
     }
 
     fun split(

@@ -228,6 +228,7 @@ object SettingsFieldPolicy {
         portable("tencentOcrLanguage", R.string.settings_search_item_tencent_lang),
         portable("paddleModelVersion", R.string.settings_search_item_paddle_download),
         portable("paddleDetectionProfile", R.string.settings_search_item_dbnet_advanced),
+        portable("paddleOcrAccelerator", R.string.settings_paddle_accelerator_label),
         privateConnection("paddleModelMirrorUrl", R.string.settings_search_item_paddle_download),
         privateConnection("mangaOcrModelMirrorUrl", R.string.settings_search_item_manga_ocr_download),
         // Keep the hidden optional package mirror in storage/import/export, but do not expose a

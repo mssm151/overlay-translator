@@ -39,6 +39,56 @@ class CpuThreadPolicyTest {
     }
 
     @Test
+    fun selectPerformanceCoreThreads_detectsBigLittleTopologies() {
+        // Snapdragon 8+ Gen 1 (4x LITTLE + 3x Big + 1x Prime) -> 4
+        assertEquals(
+            4,
+            CpuThreadPolicy.selectPerformanceCoreThreads(
+                listOf(2016000, 2016000, 2016000, 2016000, 2745600, 2745600, 2745600, 3187200),
+                availableProcessors = 8,
+            ),
+        )
+        // Snapdragon 8 Gen 2 (3x LITTLE + 4x Big + 1x Prime) -> 5
+        assertEquals(
+            5,
+            CpuThreadPolicy.selectPerformanceCoreThreads(
+                listOf(2016000, 2016000, 2016000, 2803200, 2803200, 2803200, 2803200, 3187200),
+                availableProcessors = 8,
+            ),
+        )
+        // Snapdragon 8 Gen 3 (2x LITTLE + 5x Big + 1x Prime) -> 6
+        assertEquals(
+            6,
+            CpuThreadPolicy.selectPerformanceCoreThreads(
+                listOf(2265600, 2265600, 2956800, 2956800, 3148800, 3148800, 3148800, 3302400),
+                availableProcessors = 8,
+            ),
+        )
+        // Mid-range 2+6 (6x LITTLE + 2x Big) -> 2
+        assertEquals(
+            2,
+            CpuThreadPolicy.selectPerformanceCoreThreads(
+                listOf(1800000, 1800000, 1800000, 1800000, 1800000, 1800000, 2400000, 2400000),
+                availableProcessors = 8,
+            ),
+        )
+        // All-big-core homogeneous (e.g. Dimensity 9300) -> 6
+        assertEquals(
+            6,
+            CpuThreadPolicy.selectPerformanceCoreThreads(
+                listOf(2000000, 2000000, 2000000, 2000000, 2850000, 2850000, 2850000, 3250000)
+                    .map { 3000000L },
+                availableProcessors = 8,
+            ),
+        )
+        // Unreadable sysfs fallback -> 4 on 8-core device
+        assertEquals(
+            4,
+            CpuThreadPolicy.selectPerformanceCoreThreads(emptyList(), availableProcessors = 8),
+        )
+    }
+
+    @Test
     fun nativePolicy_matchesJvmThreadBuckets() {
         val source = listOf(
             File("../llama-android/src/main/cpp/llama_thread_policy.cpp"),

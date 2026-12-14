@@ -687,6 +687,11 @@ class SettingsViewModel @Inject constructor(
         repo.update { it.copy(paddleModelVersion = version) }
     }
 
+    /** OCR 推理设备（CPU/GPU）：立即落盘；引擎在下次 ensureReady 时切换。 */
+    suspend fun savePaddleOcrAccelerator(accelerator: com.gameocr.app.data.PaddleOcrAccelerator) {
+        repo.update { it.copy(paddleOcrAccelerator = accelerator) }
+    }
+
     /** 悬浮窗口内容形态（原文+译文 / 仅译文）。立即落盘 + 即时生效，不走 [save] 流程。 */
     suspend fun saveFloatingWindowContentMode(mode: com.gameocr.app.data.FloatingWindowContentMode) {
         repo.update { it.copy(floatingWindowContentMode = mode) }
@@ -1058,6 +1063,28 @@ class SettingsViewModel @Inject constructor(
 
     fun isPaddleInstalled(version: com.gameocr.app.data.PaddleModelVersion): Boolean =
         paddleModelUiState(version).ready
+
+    /**
+     * 所选版本能否走 GPU：支持 LiteRT 的版本（[PaddleModelVersion.V6_SMALL] / [PaddleModelVersion.V6_MANGA]）
+     * 需要 LiteRT 模型齐全；其他版本没有 GPU 模型，返回 true 表示“GPU 不额外缺文件”，由引擎自动回退 CPU。
+     * 只做文件存在检查，可在 Compose 重组时同步调用。
+     */
+    fun isPaddleGpuModelReadyNow(version: com.gameocr.app.data.PaddleModelVersion): Boolean =
+        !com.gameocr.app.ocr.PaddleModelInstaller.supportsLiteRt(version) ||
+            paddleInstaller.checkLiteRtInstalled(version) != null
+
+    data class MangaOcrAccelStatus(
+        val gpuVitReady: Boolean,
+        val kvDraftReady: Boolean,
+        val detectorGpuReady: Boolean,
+    )
+
+    fun mangaOcrAccelStatusNow(detectorVersion: com.gameocr.app.data.PaddleModelVersion): MangaOcrAccelStatus =
+        MangaOcrAccelStatus(
+            gpuVitReady = mangaOcrInstaller.installedLiteRtEncoders() != null,
+            kvDraftReady = mangaOcrInstaller.installedKvDraftDecoder() != null,
+            detectorGpuReady = isPaddleGpuModelReadyNow(detectorVersion),
+        )
 
     // —— manga-ocr 端侧（日漫 OCR）——
     // 与 paddle 5 个方法严格对称。模型 ~160MB 比 paddle 大一个数量级，状态里用 MB 而非 KB。

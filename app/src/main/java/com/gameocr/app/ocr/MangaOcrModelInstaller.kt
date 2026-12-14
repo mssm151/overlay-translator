@@ -85,6 +85,82 @@ class MangaOcrModelInstaller @Inject constructor(
         )
     }
 
+    data class LiteRtEncoderFiles(
+        val b1: File?,
+        val b4: File?,
+    ) {
+        val stamp: Pair<Long, Long>
+            get() = ((b1?.length() ?: 0L) + (b4?.length() ?: 0L)) to
+                maxOf(b1?.lastModified() ?: 0L, b4?.lastModified() ?: 0L)
+    }
+
+    private val bundledUnpackLock = Any()
+    @Volatile private var bundledAccelUnpacked = false
+
+    private fun ensureBundledAccelAssets() {
+        if (bundledAccelUnpacked) return
+        synchronized(bundledUnpackLock) {
+            if (bundledAccelUnpacked) return
+            val specs = listOf(
+                Triple("models/manga_ocr/$FILE_LITERT_ENCODER_B1", File(modelsDir, FILE_LITERT_ENCODER_B1), MIN_ENCODER_BYTES),
+                Triple("models/manga_ocr/$FILE_LITERT_ENCODER_B4", File(modelsDir, FILE_LITERT_ENCODER_B4), MIN_ENCODER_BYTES),
+                Triple("models/manga_ocr/$FILE_DRAFT_CROSS_KV", File(modelsDir, FILE_DRAFT_CROSS_KV), MIN_KV_CROSS_BYTES),
+                Triple("models/manga_ocr/$FILE_DRAFT_STEP_KV_INT4", File(modelsDir, FILE_DRAFT_STEP_KV_INT4), MIN_KV_STEP_BYTES),
+            )
+            for ((assetPath, dest, minBytes) in specs) {
+                if (dest.isFile && dest.length() >= minBytes) continue
+                val tmp = File(dest.parentFile, "${dest.name}.asset.tmp")
+                runCatching {
+                    context.assets.open(assetPath).use { input ->
+                        FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                    }
+                    if (tmp.length() >= minBytes) {
+                        if (dest.exists()) dest.delete()
+                        tmp.renameTo(dest)
+                    } else {
+                        tmp.delete()
+                    }
+                }.onFailure {
+                    tmp.delete()
+                }
+            }
+            bundledAccelUnpacked = true
+        }
+    }
+
+    /** Optional LiteRT GPU ViT encoder(s) when installed in [modelsDir]. */
+    fun installedLiteRtEncoders(): LiteRtEncoderFiles? {
+        ensureBundledAccelAssets()
+        val b1 = File(modelsDir, FILE_LITERT_ENCODER_B1)
+            .takeIf { it.isFile && it.length() >= MIN_ENCODER_BYTES }
+        val b4 = File(modelsDir, FILE_LITERT_ENCODER_B4)
+            .takeIf { it.isFile && it.length() >= MIN_ENCODER_BYTES }
+        return if (b1 != null || b4 != null) LiteRtEncoderFiles(b1 = b1, b4 = b4) else null
+    }
+
+    data class KvDraftDecoderFiles(
+        val crossKv: File,
+        val stepKv: File,
+    ) {
+        val stamp: Pair<Long, Long>
+            get() = (crossKv.length() + stepKv.length()) to
+                maxOf(crossKv.lastModified(), stepKv.lastModified())
+    }
+
+    /** Optional KV-cached draft decoder pair (prefers INT4 MatMulNBits over INT8) when installed. */
+    fun installedKvDraftDecoder(): KvDraftDecoderFiles? {
+        ensureBundledAccelAssets()
+        val cross = File(modelsDir, FILE_DRAFT_CROSS_KV)
+            .takeIf { it.isFile && it.length() >= MIN_KV_CROSS_BYTES && validateOnnxFile(it) == null }
+            ?: return null
+        val step = File(modelsDir, FILE_DRAFT_STEP_KV_INT4)
+            .takeIf { it.isFile && it.length() >= MIN_KV_STEP_BYTES && validateOnnxFile(it) == null }
+            ?: File(modelsDir, FILE_DRAFT_STEP_KV)
+                .takeIf { it.isFile && it.length() >= MIN_KV_STEP_BYTES && validateOnnxFile(it) == null }
+            ?: return null
+        return KvDraftDecoderFiles(crossKv = cross, stepKv = step)
+    }
+
     /** The int8 draft decoder when it is installed; a cheap check (size and header only). */
     fun installedDraftDecoder(): File? =
         File(modelsDir, FILE_DRAFT_DECODER).takeIf { validateModelFile(FILE_DRAFT_DECODER, it) == null }
@@ -193,7 +269,7 @@ class MangaOcrModelInstaller @Inject constructor(
         var imported = 0
         for (uri in uris) {
             val name = queryDisplayName(uri) ?: continue
-            val target = (REQUIRED_FILES + OPTIONAL_FILES).firstOrNull { it == name } ?: continue
+            val target = (REQUIRED_FILES + OPTIONAL_FILES + LOCAL_ACCEL_FILES).firstOrNull { it == name } ?: continue
             val dest = File(modelsDir, target)
             val tmp = File(modelsDir, "$target.tmp")
             try {
@@ -202,7 +278,11 @@ class MangaOcrModelInstaller @Inject constructor(
                         input.copyTo(output)
                     }
                 }
-                val validationError = validateInstalledContent(target, tmp)
+                val validationError = if (target in LOCAL_ACCEL_FILES) {
+                    validateLocalAccelFile(target, tmp)
+                } else {
+                    validateInstalledContent(target, tmp)
+                }
                 if (validationError != null) {
                     throw RuntimeException("invalid manga-ocr model $name: $validationError")
                 }
@@ -234,6 +314,8 @@ class MangaOcrModelInstaller @Inject constructor(
         const val HF_REPO = "l0wgear/manga-ocr-2025-onnx"
 
         const val FILE_ENCODER = "encoder_model.onnx"
+        const val FILE_LITERT_ENCODER_B1 = "litert_encoder_b1.tflite"
+        const val FILE_LITERT_ENCODER_B4 = "litert_encoder_b4.tflite"
         const val FILE_DECODER = "decoder_model.onnx"
         const val FILE_VOCAB = "vocab.txt"
         const val FILE_CONFIG = "config.json"
@@ -243,6 +325,9 @@ class MangaOcrModelInstaller @Inject constructor(
 
         /** Int8 draft decoder for speculative decoding; see the class comment. */
         const val FILE_DRAFT_DECODER = "decoder_model.int8_pc.onnx"
+        const val FILE_DRAFT_CROSS_KV = "decoder_cross_kv.int8_pc.onnx"
+        const val FILE_DRAFT_STEP_KV = "decoder_step_kv.int8_pc.onnx"
+        const val FILE_DRAFT_STEP_KV_INT4 = "decoder_step_kv.int4.onnx"
         const val DRAFT_HF_REPO = "ciddwd/manga-ocr-2025-decoder-int8-pc"
         /** Pinned so the SHA-256 below always describes what the URL serves. */
         const val DRAFT_REVISION = "ae361bd2dcd5b353a0f33d4f2c68f90d4899f8d7"
@@ -257,6 +342,27 @@ class MangaOcrModelInstaller @Inject constructor(
 
         /** Downloaded after the required files; never required for an install to count. */
         val OPTIONAL_FILES = listOf(FILE_DRAFT_DECODER)
+
+        /** Optional local acceleration models (LiteRT GPU ViT + KV-cached INT4/INT8 draft decoder). */
+        val LOCAL_ACCEL_FILES = listOf(
+            FILE_LITERT_ENCODER_B1,
+            FILE_LITERT_ENCODER_B4,
+            FILE_DRAFT_CROSS_KV,
+            FILE_DRAFT_STEP_KV,
+            FILE_DRAFT_STEP_KV_INT4,
+        )
+
+        private fun validateLocalAccelFile(name: String, file: File): String? {
+            if (!file.exists() || !file.isFile) return "missing"
+            val minBytes = when (name) {
+                FILE_LITERT_ENCODER_B1, FILE_LITERT_ENCODER_B4 -> MIN_ENCODER_BYTES
+                FILE_DRAFT_CROSS_KV -> MIN_KV_CROSS_BYTES
+                FILE_DRAFT_STEP_KV, FILE_DRAFT_STEP_KV_INT4 -> MIN_KV_STEP_BYTES
+                else -> return "unexpected file: $name"
+            }
+            if (file.length() < minBytes) return "too small: ${file.length()} bytes"
+            return if (name.endsWith(".onnx")) validateOnnxFile(file) else null
+        }
 
         internal fun urlsFor(userMirror: String?, file: String, choice: LlmMirrorChoice): List<String> {
             if (file == FILE_DRAFT_DECODER) {
@@ -285,6 +391,8 @@ class MangaOcrModelInstaller @Inject constructor(
 
         private const val MIN_ENCODER_BYTES = 10 * 1024 * 1024L
         private const val MIN_DECODER_BYTES = 50 * 1024 * 1024L
+        private const val MIN_KV_CROSS_BYTES = 1 * 1024 * 1024L
+        private const val MIN_KV_STEP_BYTES = 20 * 1024 * 1024L
         private const val MIN_VOCAB_BYTES = 1024L
         private const val MIN_JSON_BYTES = 2L
 

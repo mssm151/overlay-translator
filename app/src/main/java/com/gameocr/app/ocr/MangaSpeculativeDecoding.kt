@@ -32,6 +32,19 @@ internal class MangaSpeculativeDecoding(
         fun logits(rows: IntArray, ids: List<IntArray>, lengths: IntArray): Array<Array<FloatArray>>
     }
 
+    /** A drafted token sequence (START + drafted tokens, without END) and whether END was hit. */
+    class Draft(val ids: IntArray, val ended: Boolean)
+
+    /** Produces speculative draft sequences for a subset of active rows (e.g. KV-cached drafter). */
+    fun interface Drafter {
+        fun draft(
+            rows: IntArray,
+            prefixes: List<IntArray>,
+            maxNewTokens: IntArray,
+            checkActive: () -> Unit,
+        ): Pair<List<Draft>, Int>
+    }
+
     class Result(
         /** START followed by the decoded ids, without the end token, per row. */
         val ids: List<IntArray>,
@@ -43,13 +56,28 @@ internal class MangaSpeculativeDecoding(
         val fallbackRows: Int,
     )
 
-    private class Draft(val ids: IntArray, val ended: Boolean)
-
     init {
         require(maxTokens > 0 && draftTokens > 0 && retryDraftTokens > 0 && maxRejectedDrafts > 0)
     }
 
-    fun decode(rowCount: Int, draft: Decoder, reference: Decoder, checkActive: () -> Unit = {}): Result {
+    fun decode(rowCount: Int, draft: Decoder, reference: Decoder, checkActive: () -> Unit = {}): Result =
+        decode(
+            rowCount = rowCount,
+            drafter = Drafter { rows, prefixes, maxNewTokens, active ->
+                continueGreedy(
+                    decoder = draft,
+                    rows = rows,
+                    prefixes = prefixes,
+                    maxNewTokens = maxNewTokens,
+                    confidences = null,
+                    checkActive = active,
+                )
+            },
+            reference = reference,
+            checkActive = checkActive,
+        )
+
+    fun decode(rowCount: Int, drafter: Drafter, reference: Decoder, checkActive: () -> Unit = {}): Result {
         require(rowCount > 0) { "rowCount must be positive" }
         val accepted = MutableList(rowCount) { intArrayOf(startTokenId) }
         val confidences = List(rowCount) { FloatArray(maxTokens + 1) { Float.NaN } }
@@ -60,12 +88,10 @@ internal class MangaSpeculativeDecoding(
         while (true) {
             val rows = (0 until rowCount).filter { results[it] == null && rejected[it] < maxRejectedDrafts }.toIntArray()
             if (rows.isEmpty()) break
-            val drafted = continueGreedy(
-                decoder = draft,
+            val drafted = drafter.draft(
                 rows = rows,
                 prefixes = rows.map { accepted[it] },
                 maxNewTokens = IntArray(rows.size) { if (rejected[rows[it]] == 0) draftTokens else retryDraftTokens },
-                confidences = null,
                 checkActive = checkActive,
             ).also { draftCalls += it.second }.first
             checkActive()

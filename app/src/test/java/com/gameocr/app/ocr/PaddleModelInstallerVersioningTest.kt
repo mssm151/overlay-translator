@@ -37,6 +37,10 @@ class PaddleModelInstallerVersioningTest {
             Case("notes.txt", PaddleModelVersion.V6_SMALL, null),
             Case("notes.txt", PaddleModelVersion.V6_MEDIUM, null),
             Case("det.bin", PaddleModelVersion.V5_MOBILE, null),
+            Case("manga_det.onnx", PaddleModelVersion.V6_MANGA, PaddleModelInstaller.FILE_DET),
+            Case("manga_rec.onnx", PaddleModelVersion.V6_MANGA, PaddleModelInstaller.FILE_REC),
+            Case("ppocrv6_dict.txt", PaddleModelVersion.V6_MANGA, PaddleModelInstaller.FILE_KEYS_TXT),
+            Case("notes.txt", PaddleModelVersion.V6_MANGA, null),
         )
 
         cases.forEach { case ->
@@ -49,7 +53,7 @@ class PaddleModelInstallerVersioningTest {
     }
 
     @Test
-    fun keysFileName_usesOfficialYamlForEveryVersion() {
+    fun keysFileName_usesOfficialDictFormatForEveryVersion() {
         data class Case(
             val version: PaddleModelVersion,
             val expected: String,
@@ -61,6 +65,7 @@ class PaddleModelInstallerVersioningTest {
             Case(PaddleModelVersion.V6_TINY, PaddleModelInstaller.FILE_KEYS_YAML),
             Case(PaddleModelVersion.V6_SMALL, PaddleModelInstaller.FILE_KEYS_YAML),
             Case(PaddleModelVersion.V6_MEDIUM, PaddleModelInstaller.FILE_KEYS_YAML),
+            Case(PaddleModelVersion.V6_MANGA, PaddleModelInstaller.FILE_KEYS_TXT),
         )
 
         cases.forEach { case ->
@@ -156,6 +161,32 @@ class PaddleModelInstallerVersioningTest {
     }
 
     @Test
+    fun defaultModelUrls_v6MangaUsesKellenokMangaRepository() {
+        val urls = PaddleModelInstaller.defaultModelUrls(PaddleModelVersion.V6_MANGA)
+        assertEquals(
+            listOf(
+                "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/main/det/manga_det.onnx",
+                "https://hf-mirror.com/Kellenok/PP-OCRv6_manga/resolve/main/det/manga_det.onnx",
+            ),
+            urls.det,
+        )
+        assertEquals(
+            listOf(
+                "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/main/rec/manga_rec.onnx",
+                "https://hf-mirror.com/Kellenok/PP-OCRv6_manga/resolve/main/rec/manga_rec.onnx",
+            ),
+            urls.rec,
+        )
+        assertEquals(
+            listOf(
+                "https://huggingface.co/Kellenok/PP-OCRv6_manga/resolve/main/ppocrv6_dict.txt",
+                "https://hf-mirror.com/Kellenok/PP-OCRv6_manga/resolve/main/ppocrv6_dict.txt",
+            ),
+            urls.keys,
+        )
+    }
+
+    @Test
     fun modelDirectoryName_isVersionedSoLegacyRootFilesAreNotReused() {
         val cases = listOf(
             PaddleModelVersion.V5_MOBILE to "v5",
@@ -164,6 +195,7 @@ class PaddleModelInstallerVersioningTest {
             PaddleModelVersion.V6_TINY to "v6tiny",
             PaddleModelVersion.V6_SMALL to "v6small",
             PaddleModelVersion.V6_MEDIUM to "v6medium",
+            PaddleModelVersion.V6_MANGA to "v6manga",
         )
         cases.forEach { (version, expected) ->
             assertEquals(version.name, expected, PaddleModelInstaller.modelDirectoryName(version))

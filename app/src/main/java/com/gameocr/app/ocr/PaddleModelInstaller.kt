@@ -4,6 +4,7 @@ import android.content.Context
 import com.gameocr.app.R
 import com.gameocr.app.data.LlmMirrorChoice
 import com.gameocr.app.data.PaddleModelVersion
+import com.gameocr.app.data.PaddleOcrAccelerator
 import com.gameocr.app.data.SettingsRepository
 import com.gameocr.app.download.ModelFileDownloader
 import com.gameocr.app.download.ModelDownloadWorkPolicy
@@ -49,6 +50,21 @@ class PaddleModelInstaller @Inject constructor(
         val totalBytes: Long get() = det.length() + rec.length() + keys.length()
     }
 
+    /**
+     * PP-OCRv6 small 的 LiteRT 模型文件。GPU 推理只使用这一套；识别模型按输入宽度分桶，
+     * 与 LiteRT 固定 shape 的要求对应。
+     */
+    data class LiteRtFiles(
+        val det: File,
+        val rec: Map<Int, File>,
+        val charset: File,
+    ) {
+        val allReady: Boolean
+            get() = det.exists() && rec.values.all { it.exists() } && charset.exists()
+        val totalBytes: Long
+            get() = det.length() + rec.values.sumOf { it.length() } + charset.length()
+    }
+
     fun checkInstalled(): InstalledFiles? =
         PaddleModelVersion.entries.firstNotNullOfOrNull { version -> checkInstalled(version) }
 
@@ -58,6 +74,55 @@ class PaddleModelInstaller @Inject constructor(
         val rec = File(dir, FILE_REC)
         val keys = File(dir, PaddleModelInstaller.keysFileName(version))
         val files = InstalledFiles(det, rec, keys)
+        return files.takeIf { it.allReady }
+    }
+
+    private val bundledMangaLiteRtLock = Any()
+    @Volatile private var bundledMangaLiteRtUnpacked = false
+
+    private fun ensureBundledMangaLiteRtAssets(dir: File) {
+        if (bundledMangaLiteRtUnpacked) return
+        synchronized(bundledMangaLiteRtLock) {
+            if (bundledMangaLiteRtUnpacked) return
+            val names = buildList {
+                add(LITERT_FILE_DET)
+                LITERT_MANGA_REC_BUCKETS.forEach { add(litertRecFileName(it)) }
+                add(LITERT_FILE_CHARSET)
+            }
+            for (name in names) {
+                val dest = File(dir, name)
+                if (dest.isFile && dest.length() > 0L) continue
+                val tmp = File(dir, "$name.asset.tmp")
+                runCatching {
+                    context.assets.open("models/paddle/v6manga/$name").use { input ->
+                        FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                    }
+                    if (tmp.length() > 0L) {
+                        if (dest.exists()) dest.delete()
+                        tmp.renameTo(dest)
+                    } else {
+                        tmp.delete()
+                    }
+                }.onFailure {
+                    tmp.delete()
+                }
+            }
+            bundledMangaLiteRtUnpacked = true
+        }
+    }
+
+    /** PP-OCRv6 small 与 V6_MANGA 支持配套的 LiteRT 模型；其他版本返回 null。 */
+    fun checkLiteRtInstalled(version: PaddleModelVersion): LiteRtFiles? {
+        if (!supportsLiteRt(version)) return null
+        val dir = dirFor(version)
+        if (version == PaddleModelVersion.V6_MANGA) {
+            ensureBundledMangaLiteRtAssets(dir)
+        }
+        val files = LiteRtFiles(
+            det = File(dir, LITERT_FILE_DET),
+            rec = litertRecBuckets(version).associateWith { File(dir, litertRecFileName(it)) },
+            charset = File(dir, LITERT_FILE_CHARSET),
+        )
         return files.takeIf { it.allReady }
     }
 
@@ -99,11 +164,17 @@ class PaddleModelInstaller @Inject constructor(
         val modelUrls = PaddleModelInstaller.defaultModelUrls(version)
         val keysFile = PaddleModelInstaller.keysFileName(version)
 
-        val plans: List<Triple<String, File, List<String>>> = listOf(
-            Triple(FILE_DET, File(dir, FILE_DET), urlsFor(userMirror, FILE_DET, modelUrls.det, settings.localLlmMirror)),
-            Triple(FILE_REC, File(dir, FILE_REC), urlsFor(userMirror, FILE_REC, modelUrls.rec, settings.localLlmMirror)),
-            Triple(keysFile, File(dir, keysFile), urlsFor(userMirror, keysFile, modelUrls.keys, settings.localLlmMirror))
-        )
+        val plans: List<Triple<String, File, List<String>>> = buildList {
+            add(Triple(FILE_DET, File(dir, FILE_DET), urlsFor(userMirror, FILE_DET, modelUrls.det, settings.localLlmMirror)))
+            add(Triple(FILE_REC, File(dir, FILE_REC), urlsFor(userMirror, FILE_REC, modelUrls.rec, settings.localLlmMirror)))
+            add(Triple(keysFile, File(dir, keysFile), urlsFor(userMirror, keysFile, modelUrls.keys, settings.localLlmMirror)))
+            // GPU 是用户显式选择的能力：只有 CPU 路径时不必多下 ~77MB 的 LiteRT 模型。
+            if (version == PaddleModelVersion.V6_SMALL &&
+                settings.paddleOcrAccelerator == PaddleOcrAccelerator.GPU
+            ) {
+                addAll(litertDownloadPlans(dir, settings.localLlmMirror))
+            }
+        }
 
         for ((name, dest, urls) in plans) {
             if (dest.exists() && dest.length() > 0) {
@@ -204,16 +275,73 @@ class PaddleModelInstaller @Inject constructor(
             val header = ByteArray(256)
             val count = file.inputStream().use { it.read(header) }
             val text = String(header, 0, count.coerceAtLeast(0), Charsets.UTF_8).trimStart().lowercase()
-            return if (text.startsWith("<!doctype") || text.startsWith("<html") ||
-                text.startsWith("<?xml") || text.startsWith("version https://git-lfs") ||
-                (name.endsWith(".onnx") && text.startsWith("{"))) "looks like error response" else null
+            return when {
+                text.startsWith("<!doctype") || text.startsWith("<html") ||
+                    text.startsWith("<?xml") || text.startsWith("version https://git-lfs") ||
+                    (name.endsWith(".onnx") && text.startsWith("{")) -> "looks like error response"
+                // A real PP-OCRv6 TFLite file is > 1MB; a few hundred bytes means an error page.
+                name.endsWith(".tflite") && file.length() < 1_000_000L -> "model file too small"
+                name.endsWith(".json") && !text.startsWith("[") -> "looks like error response"
+                else -> null
+            }
         }
 
         const val FILE_DET = "det.onnx"
         const val FILE_REC = "rec.onnx"
         /** PaddleOCR 官方字典内嵌在 inference.yml，下载后统一保存为 keys.yml。 */
         const val FILE_KEYS_YAML = "keys.yml"
+        /** PP-OCRv6 manga 微调仓库提供的是纯文本字典（每行一个字符，19053 行）。 */
+        const val FILE_KEYS_TXT = "keys.txt"
         private const val LEGACY_FILE_KEYS = "keys.txt"
+
+        const val LITERT_FILE_DET = "litert_det.tflite"
+        const val LITERT_FILE_CHARSET = "litert_characters.json"
+        internal val LITERT_REC_BUCKETS = listOf(320, 640, 960)
+        internal val LITERT_MANGA_REC_BUCKETS = listOf(320, 640, 992)
+        internal fun litertRecFileName(width: Int): String = "litert_rec_$width.tflite"
+
+        internal fun supportsLiteRt(version: PaddleModelVersion): Boolean =
+            version == PaddleModelVersion.V6_SMALL || version == PaddleModelVersion.V6_MANGA
+
+        internal fun litertRecBuckets(version: PaddleModelVersion): List<Int> =
+            if (version == PaddleModelVersion.V6_MANGA) LITERT_MANGA_REC_BUCKETS else LITERT_REC_BUCKETS
+
+        /** LiteRT Community 的 PP-OCRv6 small 模型（det 640 / rec 320,640,960 / 字典）。 */
+        private const val LITERT_REPO = "litert-community/PP-OCRv6-Small-LiteRT"
+        private fun litertUrls(file: String): List<String> = listOf(
+            "https://huggingface.co/$LITERT_REPO/resolve/main/$file",
+            "https://hf-mirror.com/$LITERT_REPO/resolve/main/$file",
+        )
+
+        internal fun litertDownloadPlans(
+            dir: File,
+            choice: LlmMirrorChoice,
+        ): List<Triple<String, File, List<String>>> = buildList {
+            add(
+                Triple(
+                    LITERT_FILE_DET,
+                    File(dir, LITERT_FILE_DET),
+                    orderedDefaults(litertUrls("ppocrv6_small_det_640_fp32.tflite"), choice),
+                )
+            )
+            LITERT_REC_BUCKETS.forEach { bucket ->
+                val name = litertRecFileName(bucket)
+                add(
+                    Triple(
+                        name,
+                        File(dir, name),
+                        orderedDefaults(litertUrls("ppocrv6_small_rec_${bucket}_fp32.tflite"), choice),
+                    )
+                )
+            }
+            add(
+                Triple(
+                    LITERT_FILE_CHARSET,
+                    File(dir, LITERT_FILE_CHARSET),
+                    orderedDefaults(litertUrls("characters.json"), choice),
+                )
+            )
+        }
 
         internal fun localImportTargetFileName(displayName: String, version: PaddleModelVersion): String? {
             val lower = displayName.lowercase()
@@ -221,6 +349,16 @@ class PaddleModelInstaller @Inject constructor(
                 lower.endsWith(".onnx") && "det" in lower -> FILE_DET
                 lower.endsWith(".onnx") && "rec" in lower -> FILE_REC
                 lower.endsWith(".yml") || lower.endsWith(".yaml") -> FILE_KEYS_YAML
+                version == PaddleModelVersion.V6_MANGA && lower.endsWith(".txt") &&
+                    ("dict" in lower || lower == FILE_KEYS_TXT) -> FILE_KEYS_TXT
+                supportsLiteRt(version) && lower.endsWith("characters.json") ->
+                    LITERT_FILE_CHARSET
+                supportsLiteRt(version) && lower.endsWith(".tflite") && "det" in lower ->
+                    LITERT_FILE_DET
+                supportsLiteRt(version) && lower.endsWith(".tflite") && "rec" in lower ->
+                    litertRecBuckets(version).firstNotNullOfOrNull { bucket ->
+                        litertRecFileName(bucket).takeIf { lower.contains("rec_$bucket") }
+                    }
                 else -> null
             }
         }
@@ -314,13 +452,32 @@ class PaddleModelInstaller @Inject constructor(
             "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_medium_rec_onnx/resolve/main/inference.yml"
         )
 
+        /**
+         * Kellenok/PP-OCRv6_manga：在 PP-OCRv6 上做日漫微调，检测/识别都是 PP-OCRv6 结构，
+         * 但使用日文 JIS X 0208 字典（19053 行，rec 输出 19055 类 = blank + 字典 + 空格）。
+         */
+        private const val V6_MANGA_REPO = "Kellenok/PP-OCRv6_manga"
+        private val V6_MANGA_DET_URLS = listOf(
+            "https://huggingface.co/$V6_MANGA_REPO/resolve/main/det/manga_det.onnx",
+            "https://hf-mirror.com/$V6_MANGA_REPO/resolve/main/det/manga_det.onnx"
+        )
+        private val V6_MANGA_REC_URLS = listOf(
+            "https://huggingface.co/$V6_MANGA_REPO/resolve/main/rec/manga_rec.onnx",
+            "https://hf-mirror.com/$V6_MANGA_REPO/resolve/main/rec/manga_rec.onnx"
+        )
+        private val V6_MANGA_KEYS_URLS = listOf(
+            "https://huggingface.co/$V6_MANGA_REPO/resolve/main/ppocrv6_dict.txt",
+            "https://hf-mirror.com/$V6_MANGA_REPO/resolve/main/ppocrv6_dict.txt"
+        )
+
         internal data class ModelUrls(
             val det: List<String>,
             val rec: List<String>,
             val keys: List<String>,
         )
 
-        internal fun keysFileName(@Suppress("UNUSED_PARAMETER") version: PaddleModelVersion): String = FILE_KEYS_YAML
+        internal fun keysFileName(version: PaddleModelVersion): String =
+            if (version == PaddleModelVersion.V6_MANGA) FILE_KEYS_TXT else FILE_KEYS_YAML
 
         internal fun modelDirectoryName(version: PaddleModelVersion): String = version.dirName
 
@@ -331,6 +488,7 @@ class PaddleModelInstaller @Inject constructor(
             PaddleModelVersion.V6_TINY -> ModelUrls(V6_TINY_DET_URLS, V6_TINY_REC_URLS, V6_TINY_YML_URLS)
             PaddleModelVersion.V6_SMALL -> ModelUrls(V6_SMALL_DET_URLS, V6_SMALL_REC_URLS, V6_SMALL_YML_URLS)
             PaddleModelVersion.V6_MEDIUM -> ModelUrls(V6_MEDIUM_DET_URLS, V6_MEDIUM_REC_URLS, V6_MEDIUM_YML_URLS)
+            PaddleModelVersion.V6_MANGA -> ModelUrls(V6_MANGA_DET_URLS, V6_MANGA_REC_URLS, V6_MANGA_KEYS_URLS)
         }
 
         internal fun urlsFor(

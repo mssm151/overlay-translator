@@ -6,6 +6,14 @@ import org.junit.Test
 class PaddleModelVersionLanguageTest {
 
     @Test
+    fun mangaFineTuneUsesRepositoryPostProcessValues() {
+        assertEquals(
+            PaddleDetectionThresholds(0.15f, 0.25f, 1.4f),
+            PaddleModelVersion.V6_MANGA.officialDetectionThresholds,
+        )
+    }
+
+    @Test
     fun languageMetadata_tableDriven_matchesOfficialModelVariants() {
         data class Case(
             val version: PaddleModelVersion,
@@ -20,6 +28,7 @@ class PaddleModelVersionLanguageTest {
             Case(PaddleModelVersion.V6_TINY, 49, false),
             Case(PaddleModelVersion.V6_SMALL, 50, true),
             Case(PaddleModelVersion.V6_MEDIUM, 50, true),
+            Case(PaddleModelVersion.V6_MANGA, 1, true),
         )
 
         cases.forEach { case ->

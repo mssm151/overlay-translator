@@ -12,6 +12,7 @@ import com.gameocr.app.R
 import com.gameocr.app.data.OcrEngineKind
 import com.gameocr.app.data.PaddleDetectionProfile
 import com.gameocr.app.data.PaddleModelVersion
+import com.gameocr.app.data.PaddleOcrAccelerator
 import com.gameocr.app.data.Settings
 import com.gameocr.app.data.adaptiveOverlayActive
 import com.gameocr.app.data.paddleDetectionThresholds
@@ -29,6 +30,9 @@ import timber.log.Timber
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import kotlin.math.roundToInt
+import java.util.concurrent.Callable
+import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -430,6 +434,18 @@ class PaddleOcrEngine @Inject constructor(
     private var keys: List<String> = emptyList()
     /** 当前已加载的模型版本。版本切换时 invalidate session 强制重新加载。 */
     private var loadedVersion: PaddleModelVersion? = null
+    /** 当前实际生效的推理设备；GPU 不可用/失败时保持 CPU。 */
+    @Volatile private var activeAccelerator: PaddleOcrAccelerator = PaddleOcrAccelerator.CPU
+    /** GPU 检测输入固定 640，长边较大的页面需要 tile 才能保住小字分辨率。 */
+    internal val gpuActive: Boolean
+        get() = activeAccelerator == PaddleOcrAccelerator.GPU && liteRt != null
+    /** GPU 检测输入边长（未启用 GPU 时为 null）。 */
+    internal val liteRtDetSide: Int?
+        get() = if (gpuActive) liteRt?.detInputSide else null
+    /** GPU 引擎只对 PP-OCRv6 small 有效，创建/推理/释放都在它自己的专用线程里完成。 */
+    @Volatile private var liteRt: LiteRtPaddleEngine? = null
+    @Volatile private var liteRtDisabled = false
+    private var liteRtLoadedVersion: PaddleModelVersion? = null
     private val runCounter = AtomicLong(0L)
     private val detectCallCounter = AtomicLong(0L)
     private val detInputBufferPool = ReusableDirectBufferPool(
@@ -457,7 +473,7 @@ class PaddleOcrEngine @Inject constructor(
         kind: OcrEngineKind,
         settings: Settings,
     ): List<TextBlock> {
-        ensureReady(settings.paddleModelVersion)
+        ensureReady(settings.paddleModelVersion, settings.paddleOcrAccelerator)
         val maskFrameDecision = MangaShapeAwareFramePolicy.decide(
             shapeAwareRenderingEnabled = adaptiveOverlayActive(
                 settings.overlayStyleMode,
@@ -484,7 +500,47 @@ class PaddleOcrEngine @Inject constructor(
     }
 
     suspend fun ensureReady() {
-        ensureReady(settingsRepository.get().paddleModelVersion)
+        val settings = settingsRepository.get()
+        ensureReady(settings.paddleModelVersion, settings.paddleOcrAccelerator)
+    }
+
+    /**
+     * 后台预热 LiteRT GPU delegate。首次 CompiledModel 创建要 2~3 秒/模型；提前在服务启动时
+     * 编译，避免第一次拍照 OCR 卡 5 秒以上。CPU 路径不做任何额外工作。
+     */
+    internal suspend fun prewarmAccelerator() {
+        val settings = settingsRepository.get()
+        if (settings.paddleOcrAccelerator != PaddleOcrAccelerator.GPU) return
+        ensureReady(settings.paddleModelVersion, settings.paddleOcrAccelerator)
+        val engine = liteRt ?: return
+        withContext(Dispatchers.Default) {
+            val startedAt = SystemClock.elapsedRealtime()
+            val bitmaps = mutableListOf<Bitmap>()
+            try {
+                val page = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(android.graphics.Color.WHITE)
+                }
+                bitmaps += page
+                engine.detect(page)
+                // 常用桶 320/640 先编译（竖排日文旋转后经常落到 640）；960 只在超宽行按需编译。
+                listOf(320, 640).forEach { width ->
+                    val line = Bitmap.createBitmap(width, LiteRtOcrSizing.TARGET_HEIGHT, Bitmap.Config.ARGB_8888)
+                        .apply { eraseColor(android.graphics.Color.WHITE) }
+                    bitmaps += line
+                    engine.recognize(line)
+                }
+                Timber.i(
+                    "PaddleOCR GPU prewarm done elapsed=%dms buckets=320,640",
+                    SystemClock.elapsedRealtime() - startedAt,
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                disableLiteRt(error)
+            } finally {
+                bitmaps.forEach { if (!it.isRecycled) it.recycle() }
+            }
+        }
     }
 
     /** Reuse recognition only: no detector pass and no replacement of the current mask session. */
@@ -539,11 +595,19 @@ class PaddleOcrEngine @Inject constructor(
         }
     }
 
-    internal suspend fun ensureReady(version: PaddleModelVersion) = initLock.withLock {
+    internal suspend fun ensureReady(version: PaddleModelVersion) {
+        ensureReady(version, settingsRepository.get().paddleOcrAccelerator)
+    }
+
+    internal suspend fun ensureReady(
+        version: PaddleModelVersion,
+        accelerator: PaddleOcrAccelerator,
+    ) = initLock.withLock {
         val initStart = System.currentTimeMillis()
         Timber.i(
-            "PaddleOCR ensureReady requested version=%s loaded=%s detSession=%s recSession=%s",
+            "PaddleOCR ensureReady requested version=%s accelerator=%s loaded=%s detSession=%s recSession=%s",
             version.name,
+            accelerator.name,
             loadedVersion?.name ?: "null",
             detSession != null,
             recSession != null,
@@ -562,9 +626,17 @@ class PaddleOcrEngine @Inject constructor(
             detSession = null
             recSession = null
             loadedVersion = null
+            releaseLiteRt()
+            liteRtDisabled = false
         }
+        configureLiteRt(version, accelerator)
         if (readiness.reuseLoadedSessions) {
-            Timber.i("PaddleOCR ensureReady reuse version=%s keys=%d", version.name, keys.size)
+            Timber.i(
+                "PaddleOCR ensureReady reuse version=%s accelerator=%s keys=%d",
+                version.name,
+                activeAccelerator.name,
+                keys.size,
+            )
             return@withLock
         }
         val files = modelInstaller.checkInstalled(version)
@@ -608,9 +680,10 @@ class PaddleOcrEngine @Inject constructor(
         }
         loadedVersion = version
         Timber.i(
-            "PaddleOCR ready version=%s elapsed=%dms det=%dKB rec=%dKB keys=%d " +
+            "PaddleOCR ready version=%s accelerator=%s elapsed=%dms det=%dKB rec=%dKB keys=%d " +
                 "availableProcessors=%d ortThreads=%d firstKey='%s' lastKey='%s'",
             version.name,
+            activeAccelerator.name,
             System.currentTimeMillis() - initStart,
             files.det.length() / 1024,
             files.rec.length() / 1024,
@@ -620,6 +693,79 @@ class PaddleOcrEngine @Inject constructor(
             keys.firstOrNull().orEmpty().forPaddleOcrLog(40),
             keys.lastOrNull().orEmpty().forPaddleOcrLog(40),
         )
+    }
+
+    /**
+     * GPU 在 PP-OCRv6 small（640 det）与 V6_MANGA（960 det）上有对应模型；其余版本、
+     * 模型未下载或本进程内 GPU 已失败时，保持 CPU/ONNX 路径，并且不阻止 OCR 继续工作。
+     */
+    private fun configureLiteRt(version: PaddleModelVersion, accelerator: PaddleOcrAccelerator) {
+        val supported = version == PaddleModelVersion.V6_SMALL || version == PaddleModelVersion.V6_MANGA
+        val requested = accelerator == PaddleOcrAccelerator.GPU &&
+            supported &&
+            !liteRtDisabled
+        val files = if (requested) modelInstaller.checkLiteRtInstalled(version) else null
+        if (requested && files == null) {
+            if (activeAccelerator != PaddleOcrAccelerator.CPU || liteRt != null) {
+                Timber.i("PaddleOCR GPU selected but LiteRT files are not installed; using CPU")
+            }
+            releaseLiteRt()
+            return
+        }
+        if (!requested) {
+            if (accelerator == PaddleOcrAccelerator.GPU &&
+                !supported &&
+                activeAccelerator != PaddleOcrAccelerator.CPU
+            ) {
+                Timber.i(
+                    "PaddleOCR GPU requested version=%s has no LiteRT models; using CPU",
+                    version.name,
+                )
+            }
+            if (liteRt != null) releaseLiteRt()
+            if (activeAccelerator != PaddleOcrAccelerator.CPU &&
+                accelerator != PaddleOcrAccelerator.GPU
+            ) {
+                Timber.i("PaddleOCR inference accelerator switched to CPU")
+            }
+            activeAccelerator = PaddleOcrAccelerator.CPU
+            return
+        }
+        if (liteRt == null || liteRtLoadedVersion != version) {
+            releaseLiteRt()
+            val isManga = version == PaddleModelVersion.V6_MANGA
+            liteRt = LiteRtPaddleEngine(
+                files = checkNotNull(files),
+                cacheDir = File(context.cacheDir, "litert_gpu_cache"),
+                detInputSide = if (isManga) 960 else LiteRtOcrSizing.DET_INPUT_SIDE,
+                recInputNhwc = isManga,
+            )
+            liteRtLoadedVersion = version
+            Timber.i(
+                "PaddleOCR GPU engine prepared version=%s det=%dKB rec320=%dKB rec640=%dKB rec960=%dKB charset=%dKB",
+                version.name,
+                files.det.length() / 1024,
+                (files.rec[320]?.length() ?: 0L) / 1024,
+                (files.rec[640]?.length() ?: 0L) / 1024,
+                (files.rec[960]?.length() ?: 0L) / 1024,
+                files.charset.length() / 1024,
+            )
+        }
+        activeAccelerator = PaddleOcrAccelerator.GPU
+    }
+
+    private fun releaseLiteRt() {
+        runCatching { liteRt?.close() }
+        liteRt = null
+        liteRtLoadedVersion = null
+        activeAccelerator = PaddleOcrAccelerator.CPU
+    }
+
+    /** GPU 推理失败后本进程内不再尝试，后续调用直接用已加载的 ONNX session。 */
+    private fun disableLiteRt(error: Throwable) {
+        Timber.w(error, "PaddleOCR LiteRT GPU failed; falling back to ONNX CPU for this session")
+        liteRtDisabled = true
+        releaseLiteRt()
     }
 
     /**
@@ -881,6 +1027,55 @@ class PaddleOcrEngine @Inject constructor(
         runId: Long,
         probabilityMask: MangaProbabilityMaskAccumulator? = null,
     ): List<DBPostprocessor.Quad> {
+        // GPU 的检测输入若为 640（ONNX 的 FAST 有 960），长边超过一个 tile 的页面额外做分块，
+        // 才能保住小字；960 边的 GPU 模型（如 V6_MANGA）与 ONNX FAST 同分辨率，遵循原 profile 策略。
+        val gpuNeedsSmallInputTiling = gpuActive &&
+            (liteRt?.detInputSide ?: LiteRtOcrSizing.DET_INPUT_SIDE) < 960 &&
+            MangaOcrTiling.shouldUseTiles(bitmap.width, bitmap.height)
+        val useTiles = MangaOcrTiling.shouldUseTiles(bitmap.width, bitmap.height, profile) ||
+            gpuNeedsSmallInputTiling
+        if (useTiles && gpuActive && liteRt != null) {
+            try {
+                val (baseQuads, tiledQuads) = detectQuadsTiledLiteRtParts(
+                    bitmap = bitmap,
+                    binThresh = binThresh,
+                    scoreThresh = scoreThresh,
+                    unclipRatio = unclipRatio,
+                    profile = profile,
+                    runId = runId,
+                    retainSupport = loadedVersion == PaddleModelVersion.V5_KOREAN,
+                    splitTextColumns = loadedVersion == PaddleModelVersion.V6_SMALL,
+                    probabilityMask = probabilityMask,
+                )
+                val merged = dedupePaddleQuads(tiledQuads + baseQuads)
+                Timber.i(
+                    "PaddleOCR run#%d tiled detection profile=%s base=%d tiled=%d merged=%d duplicates=%d tiles=%d bitmap=%dx%d",
+                    runId,
+                    profile.name,
+                    baseQuads.size,
+                    tiledQuads.size,
+                    merged.size,
+                    baseQuads.size + tiledQuads.size - merged.size,
+                    MangaOcrTiling.tilesFor(bitmap.width, bitmap.height).size,
+                    bitmap.width,
+                    bitmap.height,
+                )
+                return recoverLargeTextQuads(
+                    bitmap,
+                    merged,
+                    binThresh,
+                    scoreThresh,
+                    unclipRatio,
+                    profile,
+                    runId,
+                    probabilityMask,
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                disableLiteRt(error)
+            }
+        }
         val base = detectQuads(
             bitmap = bitmap,
             binThresh = binThresh,
@@ -892,24 +1087,29 @@ class PaddleOcrEngine @Inject constructor(
             retainSupport = loadedVersion == PaddleModelVersion.V5_KOREAN,
             splitTextColumns = loadedVersion == PaddleModelVersion.V6_SMALL,
             probabilityMapObserver = probabilityMask?.let { accumulator ->
-                { map, scaleX, scaleY ->
+                { map, scaleX, scaleY, offsetX, offsetY ->
                     accumulator.merge(
                         probabilityMap = map,
                         scaleX = scaleX,
                         scaleY = scaleY,
-                        offsetX = 0,
-                        offsetY = 0,
+                        offsetX = offsetX.roundToInt(),
+                        offsetY = offsetY.roundToInt(),
                         threshold = binThresh,
                     )
                 }
             },
         )
-        if (!MangaOcrTiling.shouldUseTiles(bitmap.width, bitmap.height, profile)) {
+        val useTilesAfterBase = MangaOcrTiling.shouldUseTiles(bitmap.width, bitmap.height, profile) ||
+            (gpuActive &&
+                (liteRt?.detInputSide ?: LiteRtOcrSizing.DET_INPUT_SIDE) < 960 &&
+                MangaOcrTiling.shouldUseTiles(bitmap.width, bitmap.height))
+        if (!useTilesAfterBase) {
             Timber.i(
-                "PaddleOCR run#%d tiling skipped profile=%s enabled=%s bitmap=%dx%d tileSide=%d",
+                "PaddleOCR run#%d tiling skipped profile=%s enabled=%s gpu=%s bitmap=%dx%d tileSide=%d",
                 runId,
                 profile.name,
                 profile.enableMangaTiling,
+                gpuActive,
                 bitmap.width,
                 bitmap.height,
                 MangaOcrTiling.DEFAULT_TILE_SIDE,
@@ -933,13 +1133,13 @@ class PaddleOcrEngine @Inject constructor(
                     retainSupport = loadedVersion == PaddleModelVersion.V5_KOREAN,
                     splitTextColumns = loadedVersion == PaddleModelVersion.V6_SMALL,
                     probabilityMapObserver = probabilityMask?.let { accumulator ->
-                        { map, scaleX, scaleY ->
+                        { map, scaleX, scaleY, offsetX, offsetY ->
                             accumulator.merge(
                                 probabilityMap = map,
                                 scaleX = scaleX,
                                 scaleY = scaleY,
-                                offsetX = tile.left,
-                                offsetY = tile.top,
+                                offsetX = tile.left + offsetX.roundToInt(),
+                                offsetY = tile.top + offsetY.roundToInt(),
                                 threshold = binThresh,
                             )
                         }
@@ -996,7 +1196,7 @@ class PaddleOcrEngine @Inject constructor(
                 runId = runId,
                 passLabel = "coarse",
                 maxSideOverride = coarseLimit,
-                probabilityMapObserver = if (probabilityMask == null) null else { map, scaleX, scaleY ->
+                probabilityMapObserver = if (probabilityMask == null) null else { map, scaleX, scaleY, _, _ ->
                     coarseProbability = map
                     coarseScaleX = scaleX
                     coarseScaleY = scaleY
@@ -1048,11 +1248,33 @@ class PaddleOcrEngine @Inject constructor(
             probabilityMap: Array<FloatArray>,
             scaleX: Float,
             scaleY: Float,
+            offsetX: Float,
+            offsetY: Float,
         ) -> Unit)? = null,
         maxSideOverride: Int? = null,
         retainSupport: Boolean = false,
         splitTextColumns: Boolean = false,
     ): List<DBPostprocessor.Quad> {
+        if (activeAccelerator == PaddleOcrAccelerator.GPU && liteRt != null) {
+            try {
+                return detectQuadsLiteRt(
+                    bitmap = bitmap,
+                    binThresh = binThresh,
+                    scoreThresh = scoreThresh,
+                    unclipRatio = unclipRatio,
+                    runId = runId,
+                    passLabel = passLabel,
+                    probabilityMapObserver = probabilityMapObserver,
+                    retainSupport = retainSupport,
+                    splitTextColumns = splitTextColumns,
+                )
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                // 本次调用立即改用下方 ONNX 路径，下一轮不再尝试 GPU。
+                disableLiteRt(error)
+            }
+        }
         val trace = runId?.let { "run#$it " }.orEmpty()
         val detectCallId = detectCallCounter.incrementAndGet()
         val session = detSession ?: run {
@@ -1161,6 +1383,8 @@ class PaddleOcrEngine @Inject constructor(
                             probMap,
                             outputScale.x,
                             outputScale.y,
+                            0f,
+                            0f,
                         )
 
                         val postStartedAtNs = SystemClock.elapsedRealtimeNanos()
@@ -1265,6 +1489,262 @@ class PaddleOcrEngine @Inject constructor(
     }
 
     /**
+     * GPU 分块检测流水线：在 GPU 线程推理当前块时，主线程并行完成上一块的 DBNet 后处理和
+     * 下一块的缩放/归一化，避免 CPU 与 GPU 串行互相等待。返回 (fullQuads, tiledQuads)
+     * 供 PaddleOCR（直接去重）和 MangaOCR（[fuseMangaOcrQuads]）各自融合。
+     */
+    internal fun detectQuadsTiledLiteRtParts(
+        bitmap: Bitmap,
+        binThresh: Float,
+        scoreThresh: Float,
+        unclipRatio: Float,
+        profile: PaddleDetectionProfile,
+        runId: Long? = null,
+        passPrefix: String = "",
+        retainSupport: Boolean = false,
+        splitTextColumns: Boolean = false,
+        probabilityMask: MangaProbabilityMaskAccumulator? = null,
+    ): Pair<List<DBPostprocessor.Quad>, List<DBPostprocessor.Quad>> {
+        val engine = checkNotNull(liteRt)
+        val tiles = MangaOcrTiling.tilesFor(bitmap.width, bitmap.height)
+
+        data class PassSpec(
+            val tile: OcrTile?,
+            val label: String,
+        )
+        data class PreparedPass(
+            val spec: PassSpec,
+            val passBitmap: Bitmap,
+            val ownsBitmap: Boolean,
+            val input: PreparedLiteRtDetectionInput,
+            val startedAt: Long,
+        )
+
+        val specs = buildList(tiles.size + 1) {
+            add(PassSpec(tile = null, label = "${passPrefix}full"))
+            tiles.forEach { tile -> add(PassSpec(tile = tile, label = "${passPrefix}tile[$tile]")) }
+        }
+        val ownedBitmaps = mutableListOf<Bitmap>()
+
+        fun preparePass(spec: PassSpec): PreparedPass {
+            val startedAt = SystemClock.elapsedRealtime()
+            val passBitmap = if (spec.tile == null) {
+                bitmap
+            } else {
+                Bitmap.createBitmap(
+                    bitmap,
+                    spec.tile.left,
+                    spec.tile.top,
+                    spec.tile.width,
+                    spec.tile.height,
+                ).also { ownedBitmaps += it }
+            }
+            val input = engine.prepareDetectionInput(passBitmap)
+            return PreparedPass(
+                spec = spec,
+                passBitmap = passBitmap,
+                ownsBitmap = spec.tile != null,
+                input = input,
+                startedAt = startedAt,
+            )
+        }
+
+        val base = mutableListOf<DBPostprocessor.Quad>()
+        val tiled = mutableListOf<DBPostprocessor.Quad>()
+        try {
+            var current = preparePass(specs[0])
+            var currentFuture = engine.submitDetection(current.input)
+            for (index in specs.indices) {
+                val next = if (index + 1 < specs.size) preparePass(specs[index + 1]) else null
+                val raw = LiteRtPaddleEngine.awaitFuture(currentFuture)
+                val nextFuture = next?.let { engine.submitDetection(it.input) }
+
+                val result = engine.finishDetection(current.input, raw, current.startedAt)
+                val tile = current.spec.tile
+                val observer: ((Array<FloatArray>, Float, Float, Float, Float) -> Unit)? =
+                    probabilityMask?.let { accumulator ->
+                        { map, scaleX, scaleY, offsetX, offsetY ->
+                            accumulator.merge(
+                                probabilityMap = map,
+                                scaleX = scaleX,
+                                scaleY = scaleY,
+                                offsetX = (tile?.left ?: 0) + offsetX.roundToInt(),
+                                offsetY = (tile?.top ?: 0) + offsetY.roundToInt(),
+                                threshold = binThresh,
+                            )
+                        }
+                    }
+                val quads = postprocessLiteRtDetection(
+                    bitmap = current.passBitmap,
+                    result = result,
+                    binThresh = binThresh,
+                    scoreThresh = scoreThresh,
+                    unclipRatio = unclipRatio,
+                    runId = runId,
+                    passLabel = current.spec.label,
+                    probabilityMapObserver = observer,
+                    retainSupport = retainSupport,
+                    splitTextColumns = splitTextColumns,
+                )
+                if (tile == null) {
+                    base += quads
+                } else {
+                    tiled += quads.map { it.offsetBy(tile.left.toFloat(), tile.top.toFloat()) }
+                }
+                if (current.ownsBitmap && !current.passBitmap.isRecycled) {
+                    current.passBitmap.recycle()
+                }
+                if (next != null && nextFuture != null) {
+                    current = next
+                    currentFuture = nextFuture
+                }
+            }
+        } finally {
+            ownedBitmaps.forEach { crop ->
+                if (!crop.isRecycled) crop.recycle()
+            }
+        }
+        return base to tiled
+    }
+
+    /**
+     * DBNet 的 LiteRT GPU 版本。模型输入固定 640×640、输出同尺寸；内容等比缩放并居中，
+     * 剩余区域填黑，因此后处理需要把“输出坐标”先还原到 640 输入、再去掉居中偏移。
+     *
+     * 注意：GPU 模型没有 ONNX 的动态尺寸/多尺度能力；[maxSideOverride] 在这里不生效。
+     */
+    private fun detectQuadsLiteRt(
+        bitmap: Bitmap,
+        binThresh: Float,
+        scoreThresh: Float,
+        unclipRatio: Float,
+        runId: Long?,
+        passLabel: String,
+        probabilityMapObserver: ((
+            probabilityMap: Array<FloatArray>,
+            scaleX: Float,
+            scaleY: Float,
+            offsetX: Float,
+            offsetY: Float,
+        ) -> Unit)?,
+        retainSupport: Boolean,
+        splitTextColumns: Boolean,
+    ): List<DBPostprocessor.Quad> {
+        val engine = liteRt ?: return emptyList()
+        val result = engine.detect(bitmap)
+        return postprocessLiteRtDetection(
+            bitmap = bitmap,
+            result = result,
+            binThresh = binThresh,
+            scoreThresh = scoreThresh,
+            unclipRatio = unclipRatio,
+            runId = runId,
+            passLabel = passLabel,
+            probabilityMapObserver = probabilityMapObserver,
+            retainSupport = retainSupport,
+            splitTextColumns = splitTextColumns,
+        )
+    }
+
+    private fun postprocessLiteRtDetection(
+        bitmap: Bitmap,
+        result: LiteRtDetectionResult,
+        binThresh: Float,
+        scoreThresh: Float,
+        unclipRatio: Float,
+        runId: Long?,
+        passLabel: String,
+        probabilityMapObserver: ((
+            probabilityMap: Array<FloatArray>,
+            scaleX: Float,
+            scaleY: Float,
+            offsetX: Float,
+            offsetY: Float,
+        ) -> Unit)?,
+        retainSupport: Boolean,
+        splitTextColumns: Boolean,
+    ): List<DBPostprocessor.Quad> {
+        val trace = runId?.let { "run#$it " }.orEmpty()
+        val detectCallId = detectCallCounter.incrementAndGet()
+        val outputWidth = result.outputWidth
+        val outputHeight = result.outputHeight
+        if (outputWidth <= 0 || outputHeight <= 0) {
+            Timber.w("PaddleOCR ${trace}detCall#%d GPU empty probability map", detectCallId)
+            return emptyList()
+        }
+        // 输出坐标 → 640 输入坐标 → 原图坐标。scale 用于乘法，origin 用于平移。
+        val scaleX = (result.inputWidth.toFloat() / outputWidth) / result.ratioX
+        val scaleY = (result.inputHeight.toFloat() / outputHeight) / result.ratioY
+        val originX = result.padX / result.ratioX
+        val originY = result.padY / result.ratioY
+        val stats = paddleProbMapStats(result.probMap, binThresh, scoreThresh)
+        if (stats.aboveBinThresh == 0) {
+            Timber.i(
+                "PaddleOCR ${trace}detCall#%d GPU pass=%s no probability above threshold %s",
+                detectCallId,
+                passLabel,
+                stats.toLogString(),
+            )
+        }
+        probabilityMapObserver?.invoke(result.probMap, scaleX, scaleY, originX, originY)
+
+        val postStartedAt = SystemClock.elapsedRealtime()
+        val outScaleX = outputWidth.toFloat() / result.inputWidth.coerceAtLeast(1)
+        val outScaleY = outputHeight.toFloat() / result.inputHeight.coerceAtLeast(1)
+        val roiLeft = (result.padX * outScaleX).toInt().coerceIn(0, outputWidth)
+        val roiTop = (result.padY * outScaleY).toInt().coerceIn(0, outputHeight)
+        val roiRight = kotlin.math.ceil(((result.padX + result.contentWidth) * outScaleX).toDouble())
+            .toInt().coerceIn(roiLeft, outputWidth)
+        val roiBottom = kotlin.math.ceil(((result.padY + result.contentHeight) * outScaleY).toDouble())
+            .toInt().coerceIn(roiTop, outputHeight)
+        val quads = DBPostprocessor.extractQuads(
+            probMap = result.probMap,
+            scaleX = scaleX,
+            scaleY = scaleY,
+            binThresh = binThresh,
+            scoreThresh = scoreThresh,
+            unclipRatio = unclipRatio,
+            retainSupport = retainSupport,
+            roiLeft = roiLeft,
+            roiTop = roiTop,
+            roiRight = roiRight,
+            roiBottom = roiBottom,
+            columnCutValidator = if (!splitTextColumns) null else { x, top, bottom ->
+                val center = (x * scaleX - originX).toInt().coerceIn(0, bitmap.width - 1)
+                val left = (center - 1).coerceAtLeast(0)
+                val right = (center + 2).coerceAtMost(bitmap.width)
+                val y0 = (top * scaleY - originY).toInt().coerceIn(0, bitmap.height - 1)
+                val y1 = kotlin.math.ceil(bottom * scaleY - originY).toInt()
+                    .coerceIn(y0 + 1, bitmap.height)
+                val pixels = IntArray((right - left) * (y1 - y0))
+                bitmap.getPixels(pixels, 0, right - left, left, y0, right - left, y1 - y0)
+                PaddleTextColumnSplitPolicy.clearSeparator(IntArray(pixels.size) { i ->
+                    val color = pixels[i]
+                    (((color ushr 16) and 255) * 77 + ((color ushr 8) and 255) * 150 + (color and 255) * 29) ushr 8
+                })
+            },
+        ).map { it.offsetBy(-originX, -originY) }
+        val postMs = SystemClock.elapsedRealtime() - postStartedAt
+        Timber.i(
+            "PaddleOCR ${trace}detCall#%d output accelerator=GPU pass=%s %s input=%dx%d content=%dx%d pad=(%.1f,%.1f) infer=%dms post=%dms total=%dms quads=%d",
+            detectCallId,
+            passLabel,
+            stats.toLogString(),
+            result.inputWidth,
+            result.inputHeight,
+            result.contentWidth,
+            result.contentHeight,
+            result.padX,
+            result.padY,
+            result.elapsedMs,
+            postMs,
+            result.elapsedMs + postMs,
+            quads.size,
+        )
+        return quads
+    }
+
+    /**
      * CRNN 识别：用 [Matrix.setPolyToPoly] 把 Quad 4 点透视矫正到水平矩形 → resize 到 H=48 → 跑 onnx → CTC decode。
      */
     private fun recognizeQuads(
@@ -1289,6 +1769,11 @@ class PaddleOcrEngine @Inject constructor(
             plannedRecognitionWidth(src, quad)?.let { width -> Triple(boxIndex, quad, width) }
         }
         if (planned.isEmpty()) return results
+
+        // LiteRT 识别模型是 batch=1 的固定宽度，不能复用下面的动态 batch 管线。
+        if (activeAccelerator == PaddleOcrAccelerator.GPU && liteRt != null) {
+            return recognizeQuadsLiteRt(src, planned, results, session, e, runId)
+        }
 
         // Every crop that was cut, in batch order; all of them are recycled below.
         val cutCrops = mutableListOf<PreparedRecognitionCrop>()
@@ -1346,6 +1831,201 @@ class PaddleOcrEngine @Inject constructor(
             results
         } finally {
             cutCrops.forEach { item ->
+                if (!item.crop.isRecycled) item.crop.recycle()
+            }
+        }
+    }
+
+    /**
+     * LiteRT GPU 识别：3 级流水线并发——`cropExecutor` 裁图+归一化下一行、GPU 专用线程推理当前行、
+     * 当前线程做上一行的 CTC decode，避免逐行串行等待；任一行 GPU 失败时只把该行及后续回退到 ONNX。
+     */
+    private fun recognizeQuadsLiteRt(
+        src: Bitmap,
+        planned: List<Triple<Int, DBPostprocessor.Quad, Int>>,
+        results: MutableMap<Int, PaddleRecognitionCandidate?>,
+        session: OrtSession,
+        e: OrtEnvironment,
+        runId: Long,
+    ): Map<Int, PaddleRecognitionCandidate?> {
+        data class PreparedLiteRtCrop(
+            val item: PreparedRecognitionCrop,
+            val input: PreparedLiteRtRecognitionInput?,
+        )
+        data class PendingGpuRecognition(
+            val item: PreparedRecognitionCrop,
+            val input: PreparedLiteRtRecognitionInput,
+            val startedAt: Long,
+            val future: Future<LiteRtRawRecognition>,
+        )
+
+        val prepared = mutableListOf<PreparedRecognitionCrop>()
+        fun submitPrepare(index: Int, engine: LiteRtPaddleEngine?): Future<PreparedLiteRtCrop?> =
+            cropExecutor.submit(Callable {
+                val (boxIndex, quad, _) = planned[index]
+                val item = prepareRecognitionCrop(src, quad, runId, boxIndex) ?: return@Callable null
+                val input = engine?.let { eng ->
+                    runCatching { eng.prepareRecognitionInput(item.crop) }.getOrNull()
+                }
+                PreparedLiteRtCrop(item, input)
+            })
+
+        fun finishPending(pending: PendingGpuRecognition, engine: LiteRtPaddleEngine) {
+            val boxIndex = pending.item.boxIndex
+            results[boxIndex] = try {
+                val raw = LiteRtPaddleEngine.awaitFuture(pending.future)
+                val recognized = engine.decodeRecognition(pending.input, raw, pending.startedAt)
+                val candidate = PaddleRecognitionCandidate(
+                    text = recognized.text,
+                    score = recognized.score,
+                    orientation = pending.item.orientation,
+                    targetWidth = recognized.bucketWidth,
+                    naturalWidth = recognized.requiredWidth,
+                    widthCapped = recognized.widthCapped,
+                    ctcSteps = recognized.steps,
+                    numClasses = recognized.numClasses,
+                    nonBlankSteps = recognized.nonBlankSteps,
+                    outOfRangeIdx = 0,
+                    emittedChars = recognized.emittedChars,
+                    elapsedMs = recognized.elapsedMs,
+                )
+                Timber.i(
+                    "PaddleOCR run#%d rec[%d] batched=GPU bucketW=%d requiredW=%d crop=%dx%d %s",
+                    runId,
+                    boxIndex,
+                    recognized.bucketWidth,
+                    recognized.requiredWidth,
+                    pending.item.crop.width,
+                    pending.item.crop.height,
+                    candidate.toPaddleLogString(),
+                )
+                candidate
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                disableLiteRt(error)
+                Timber.w(
+                    "PaddleOCR run#%d rec[%d] GPU failed; using ONNX for this crop",
+                    runId,
+                    boxIndex,
+                )
+                recognizeCrop(
+                    crop = pending.item.crop,
+                    orientation = pending.item.orientation,
+                    session = session,
+                    e = e,
+                    runId = runId,
+                    boxIndex = boxIndex,
+                )
+            }
+        }
+
+        var nextCropFuture: Future<PreparedLiteRtCrop?>? = if (planned.isNotEmpty()) {
+            submitPrepare(0, liteRt)
+        } else {
+            null
+        }
+        var pendingGpu: PendingGpuRecognition? = null
+        try {
+            for (index in planned.indices) {
+                val current = nextCropFuture?.let { LiteRtPaddleEngine.awaitFuture(it) }
+                nextCropFuture = if (index + 1 < planned.size) {
+                    submitPrepare(index + 1, liteRt)
+                } else {
+                    null
+                }
+                if (current == null) continue
+                prepared += current.item
+
+                val engine = liteRt
+                val input = current.input
+                if (engine == null || input == null) {
+                    pendingGpu?.let { prev ->
+                        // Pending GPU job was submitted before fallback; try to collect or fallback.
+                        val prevEngine = liteRt
+                        if (prevEngine != null) {
+                            finishPending(prev, prevEngine)
+                        } else {
+                            results[prev.item.boxIndex] = recognizeCrop(
+                                crop = prev.item.crop,
+                                orientation = prev.item.orientation,
+                                session = session,
+                                e = e,
+                                runId = runId,
+                                boxIndex = prev.item.boxIndex,
+                            )
+                        }
+                        pendingGpu = null
+                    }
+                    results[current.item.boxIndex] = recognizeCrop(
+                        crop = current.item.crop,
+                        orientation = current.item.orientation,
+                        session = session,
+                        e = e,
+                        runId = runId,
+                        boxIndex = current.item.boxIndex,
+                    )
+                    continue
+                }
+
+                // 先把当前行投入 GPU 队列，确保 GPU 线程在上一行刚结束时立即无缝衔接到下一行。
+                val currentPending = try {
+                    val startedAt = SystemClock.elapsedRealtime()
+                    PendingGpuRecognition(
+                        item = current.item,
+                        input = input,
+                        startedAt = startedAt,
+                        future = engine.submitRecognition(input),
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    disableLiteRt(error)
+                    Timber.w(
+                        "PaddleOCR run#%d rec[%d] GPU failed; using ONNX for this crop",
+                        runId,
+                        current.item.boxIndex,
+                    )
+                    results[current.item.boxIndex] = recognizeCrop(
+                        crop = current.item.crop,
+                        orientation = current.item.orientation,
+                        session = session,
+                        e = e,
+                        runId = runId,
+                        boxIndex = current.item.boxIndex,
+                    )
+                    null
+                }
+
+                // 趁 GPU 正在推理 current，主线程解码上一行的 CTC 输出。
+                pendingGpu?.let { prev ->
+                    finishPending(prev, engine)
+                }
+                pendingGpu = currentPending
+            }
+
+            pendingGpu?.let { last ->
+                val engine = liteRt
+                if (engine != null) {
+                    finishPending(last, engine)
+                } else {
+                    results[last.item.boxIndex] = recognizeCrop(
+                        crop = last.item.crop,
+                        orientation = last.item.orientation,
+                        session = session,
+                        e = e,
+                        runId = runId,
+                        boxIndex = last.item.boxIndex,
+                    )
+                }
+                pendingGpu = null
+            }
+            return results
+        } finally {
+            nextCropFuture?.let { future ->
+                runCatching { LiteRtPaddleEngine.awaitFuture(future) }.getOrNull()?.let { prepared += it.item }
+            }
+            prepared.forEach { item ->
                 if (!item.crop.isRecycled) item.crop.recycle()
             }
         }
@@ -1817,6 +2497,7 @@ class PaddleOcrEngine @Inject constructor(
         runCatching { detSession?.close() }
         runCatching { recSession?.close() }
         runCatching { env?.close() }
+        releaseLiteRt()
         detSession = null
         recSession = null
         env = null

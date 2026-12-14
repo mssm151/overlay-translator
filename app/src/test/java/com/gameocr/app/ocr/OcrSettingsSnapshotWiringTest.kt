@@ -23,7 +23,11 @@ class OcrSettingsSnapshotWiringTest {
             Case("Manga compatibility path reads once", manga, "return recognize(bitmap, kind, settingsRepository.get())"),
             Case("Manga snapshot drives inference", manga, "runFull(bitmap, settings)"),
             Case("Paddle compatibility path reads once", paddle, "return recognize(bitmap, kind, settingsRepository.get())"),
-            Case("Paddle snapshot selects model", paddle, "ensureReady(settings.paddleModelVersion)"),
+            Case(
+                "Paddle snapshot selects model and accelerator",
+                paddle,
+                "ensureReady(settings.paddleModelVersion, settings.paddleOcrAccelerator)",
+            ),
             Case("word select forwards snapshot", capture, "ocrEngine.recognize(cropped, settings.ocrEngine,"),
             Case("loop ROI forwards snapshot", capture, "ocrEngine.recognize(preprocessed, pending.effectiveEngine, settings)"),
             Case("first pass forwards snapshot", capture, "ocrEngine.recognize(preprocessed, effectiveEngine, settings)"),

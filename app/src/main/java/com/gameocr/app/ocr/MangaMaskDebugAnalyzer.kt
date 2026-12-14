@@ -865,27 +865,67 @@ internal object MangaMaskDebugAnalyzer {
         val darkBarrierThreshold = (
             background.lowLuminance - EDGE_DARK_BACKGROUND_GAP
             ).coerceIn(EDGE_MIN_DARK_THRESHOLD, EDGE_MAX_DARK_THRESHOLD)
+        val w = roi.width
+        val h = roi.height
         val barrier = BooleanArray(localLuminances.size)
-        for (y in 0 until roi.height) {
-            for (x in 0 until roi.width) {
-                val index = y * roi.width + x
-                val left = localLuminances[y * roi.width + (x - 1).coerceAtLeast(0)]
-                val right = localLuminances[y * roi.width + (x + 1).coerceAtMost(roi.width - 1)]
-                val top = localLuminances[(y - 1).coerceAtLeast(0) * roi.width + x]
-                val bottom = localLuminances[(y + 1).coerceAtMost(roi.height - 1) * roi.width + x]
-                val gradient = kotlin.math.abs(right - left) + kotlin.math.abs(bottom - top)
-                barrier[index] = localLuminances[index] <= darkBarrierThreshold ||
-                    gradient >= EDGE_GRADIENT_THRESHOLD
+        val lastX = w - 1
+        val lastY = h - 1
+        for (y in 0 until h) {
+            val rowBase = y * w
+            val topBase = (if (y > 0) y - 1 else 0) * w
+            val botBase = (if (y < lastY) y + 1 else lastY) * w
+            // Left border x = 0
+            run {
+                val r = if (lastX > 0) localLuminances[rowBase + 1] else localLuminances[rowBase]
+                val l = localLuminances[rowBase]
+                val grad = kotlin.math.abs(r - l) +
+                    kotlin.math.abs(localLuminances[botBase] - localLuminances[topBase])
+                barrier[rowBase] = l <= darkBarrierThreshold || grad >= EDGE_GRADIENT_THRESHOLD
+            }
+            var x = 1
+            while (x < lastX) {
+                val index = rowBase + x
+                val luma = localLuminances[index]
+                if (luma <= darkBarrierThreshold) {
+                    barrier[index] = true
+                } else {
+                    val grad = kotlin.math.abs(localLuminances[index + 1] - localLuminances[index - 1]) +
+                        kotlin.math.abs(localLuminances[botBase + x] - localLuminances[topBase + x])
+                    if (grad >= EDGE_GRADIENT_THRESHOLD) barrier[index] = true
+                }
+                x++
+            }
+            // Right border x = lastX (if w > 1)
+            if (lastX > 0) {
+                val index = rowBase + lastX
+                val l = localLuminances[index - 1]
+                val r = localLuminances[index]
+                val grad = kotlin.math.abs(r - l) +
+                    kotlin.math.abs(localLuminances[botBase + lastX] - localLuminances[topBase + lastX])
+                barrier[index] = r <= darkBarrierThreshold || grad >= EDGE_GRADIENT_THRESHOLD
             }
         }
         val sealedBarrier = BinarySquareDilation.dilate(
             input = barrier,
-            width = roi.width,
-            height = roi.height,
+            width = w,
+            height = h,
             radius = EDGE_BARRIER_DILATION_PX,
         )
-        val walkable = BooleanArray(sealedBarrier.size) { index ->
-            !sealedBarrier[index] && (allowedInterior == null || allowedInterior[index])
+        val walkable = BooleanArray(sealedBarrier.size)
+        if (allowedInterior == null) {
+            var i = 0
+            val n = sealedBarrier.size
+            while (i < n) {
+                walkable[i] = !sealedBarrier[i]
+                i++
+            }
+        } else {
+            var i = 0
+            val n = sealedBarrier.size
+            while (i < n) {
+                walkable[i] = !sealedBarrier[i] && allowedInterior[i]
+                i++
+            }
         }
         val reusableSeeds = seedCandidates ?: members.map { polygon ->
             buildSeedCandidates(
@@ -971,20 +1011,46 @@ internal object MangaMaskDebugAnalyzer {
         imageHeight: Int,
     ): MangaSeedSearchOrder {
         val bounds = clamp(polygon.bounds, imageWidth, imageHeight)
-        val centerX = polygon.points.map { it.x }.average().toFloat()
-        val centerY = polygon.points.map { it.y }.average().toFloat()
+        val pts = polygon.points
+        val nPts = pts.size
+        var sumX = 0.0
+        var sumY = 0.0
+        val px = FloatArray(nPts)
+        val py = FloatArray(nPts)
+        for (i in 0 until nPts) {
+            val pt = pts[i]
+            px[i] = pt.x
+            py[i] = pt.y
+            sumX += pt.x
+            sumY += pt.y
+        }
+        val centerX = (sumX / nPts).toFloat()
+        val centerY = (sumY / nPts).toFloat()
         val capacity = bounds.width * bounds.height
         val globalIndices = IntArray(capacity)
         val distances = FloatArray(capacity)
+        val crossings = FloatArray(nPts)
         var count = 0
         for (y in bounds.top until bounds.bottom) {
-            for (x in bounds.left until bounds.right) {
-                if (!pointInPolygon(x + 0.5f, y + 0.5f, polygon.points)) continue
-                val dx = x + 0.5f - centerX
-                val dy = y + 0.5f - centerY
-                globalIndices[count] = y * imageWidth + x
-                distances[count] = dx * dx + dy * dy
-                count++
+            val sampleY = y + 0.5f
+            val crossCount = computeRowCrossings(sampleY, px, py, nPts, crossings)
+            if (crossCount < 2) continue
+            val dy = sampleY - centerY
+            val dy2 = dy * dy
+            val rowBase = y * imageWidth
+            var cIdx = 0
+            while (cIdx + 1 < crossCount) {
+                val xStart = maxOf(bounds.left, kotlin.math.ceil((crossings[cIdx] - 0.5f).toDouble()).toInt())
+                val xEnd = minOf(bounds.right, kotlin.math.ceil((crossings[cIdx + 1] - 0.5f).toDouble()).toInt())
+                var x = xStart
+                while (x < xEnd) {
+                    val dx = x + 0.5f - centerX
+                    globalIndices[count] = rowBase + x
+                    distances[count] = dx * dx + dy2
+                    count++
+                    x++
+                }
+                cIdx += 2
             }
         }
         return MangaSeedSearchOrder.prepare(
@@ -1002,23 +1068,78 @@ internal object MangaMaskDebugAnalyzer {
     ): Float {
         var memberPixels = 0
         var coveredPixels = 0
-        members.forEach { polygon ->
+        val roiW = roi.width
+        val roiLeft = roi.left
+        val roiTop = roi.top
+        for (mIdx in members.indices) {
+            val polygon = members[mIdx]
             val bounds = polygon.bounds
-            val left = max(bounds.left, roi.left)
-            val top = max(bounds.top, roi.top)
+            val left = max(bounds.left, roiLeft)
+            val top = max(bounds.top, roiTop)
             val right = minOf(bounds.right, roi.right)
             val bottom = minOf(bounds.bottom, roi.bottom)
+            if (left >= right || top >= bottom) continue
+            val pts = polygon.points
+            val nPts = pts.size
+            val px = FloatArray(nPts)
+            val py = FloatArray(nPts)
+            for (i in 0 until nPts) {
+                val pt = pts[i]
+                px[i] = pt.x
+                py[i] = pt.y
+            }
+            val crossings = FloatArray(nPts)
             for (y in top until bottom) {
-                for (x in left until right) {
-                    if (!pointInPolygon(x + 0.5f, y + 0.5f, polygon.points)) continue
-                    memberPixels++
-                    if (region[(y - roi.top) * roi.width + (x - roi.left)]) {
-                        coveredPixels++
+                val crossCount = computeRowCrossings(y + 0.5f, px, py, nPts, crossings)
+                if (crossCount < 2) continue
+                val localRowBase = (y - roiTop) * roiW - roiLeft
+                var cIdx = 0
+                while (cIdx + 1 < crossCount) {
+                    val xStart = maxOf(left, kotlin.math.ceil((crossings[cIdx] - 0.5f).toDouble()).toInt())
+                    val xEnd = minOf(right, kotlin.math.ceil((crossings[cIdx + 1] - 0.5f).toDouble()).toInt())
+                    var x = xStart
+                    while (x < xEnd) {
+                        memberPixels++
+                        if (region[localRowBase + x]) coveredPixels++
+                        x++
                     }
+                    cIdx += 2
                 }
             }
         }
         return if (memberPixels == 0) 0f else coveredPixels.toFloat() / memberPixels
+    }
+
+    /**
+     * Exact scanline equivalent of [pointInPolygon]: collects sorted X-intersections for a given
+     * horizontal line `sampleY`, avoiding per-pixel List iterator allocations and float divisions.
+     */
+    private fun computeRowCrossings(
+        sampleY: Float,
+        px: FloatArray,
+        py: FloatArray,
+        nPts: Int,
+        outCrossings: FloatArray,
+    ): Int {
+        var count = 0
+        var prevIdx = nPts - 1
+        for (currIdx in 0 until nPts) {
+            val cy = py[currIdx]
+            val pyVal = py[prevIdx]
+            if ((cy > sampleY) != (pyVal > sampleY)) {
+                val xCross = (px[prevIdx] - px[currIdx]) * (sampleY - cy) / (pyVal - cy + 1e-6f) + px[currIdx]
+                // Insertion sort into outCrossings (typically 2 elements)
+                var pos = count
+                while (pos > 0 && outCrossings[pos - 1] > xCross) {
+                    outCrossings[pos] = outCrossings[pos - 1]
+                    pos--
+                }
+                outCrossings[pos] = xCross
+                count++
+            }
+            prevIdx = currIdx
+        }
+        return count
     }
 
     private fun floodCandidateRegion(

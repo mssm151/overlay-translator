@@ -22,6 +22,9 @@ local.properties
 
 # 本地 OCR 调试用的 PaddleOCR 模型文件（每份十几 MB，不入库）
 tools/local_ocr_debug/models/
+# Local bundled GPU/KV-cache acceleration models (~142 MB) for local Release builds; do not commit binaries.
+app/src/main/assets/models/manga_ocr/
+app/src/main/assets/models/paddle/
 
 # 临时截图 / 调试产物
 /tmp/

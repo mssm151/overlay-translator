@@ -13,7 +13,9 @@ plugins {
 }
 
 hilt {
-    enableAggregatingTask = false
+    // Needed for app-module @EntryPoint under KSP (instrumentation tests resolve OCR singletons
+    // through OcrPipelineEntryPoint). With this off, generated components omit entry points.
+    enableAggregatingTask = true
 }
 
 /**
@@ -200,7 +202,9 @@ android {
         freeCompilerArgs += listOf(
             "-opt-in=kotlinx.serialization.ExperimentalSerializationApi",
             "-opt-in=kotlinx.coroutines.ExperimentalCoroutinesApi",
-            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api"
+            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api",
+            // LiteRT 2.2.0 ships Kotlin 2.3 metadata; this project still builds with Kotlin 2.1.
+            "-Xskip-metadata-version-check"
         )
     }
 
@@ -254,6 +258,8 @@ dependencies {
     // Hilt
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
+    // Lets instrumentation tests declare @EntryPoint interfaces against the app component.
+    kspAndroidTest(libs.hilt.compiler)
     implementation(libs.hilt.navigation.compose)
     implementation(libs.hilt.work)
     ksp(libs.hilt.work.compiler)
@@ -302,6 +308,9 @@ dependencies {
     // 端侧 LLM 翻译（llama.cpp + GGUF）。运行时仅在 Build.VERSION.SDK_INT >= 33 启用，
     // 详见 :llama-android 模块说明与 LlamaEngineHolder。
     implementation(project(":llama-android"))
+
+    // PP-OCRv6 small 的 LiteRT 版本：可选的 GPU（OpenCL/OpenGL）OCR 加速。CPU 路径仍走 ONNX。
+    implementation(libs.litert)
 
     // Test
     testImplementation(libs.junit)

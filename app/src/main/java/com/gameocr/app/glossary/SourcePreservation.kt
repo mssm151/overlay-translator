@@ -39,12 +39,20 @@ internal object SourcePreservationMatcher {
             .toList()
         if (candidates.isEmpty()) return emptySet()
 
+        val caseSensitiveSet = HashSet<String>(candidates.size)
+        val caseInsensitiveSet = HashSet<String>(candidates.size)
+        for (term in candidates) {
+            if (term.caseSensitive) {
+                caseSensitiveSet.add(normalize(term.sourceTerm, caseSensitive = true))
+            } else {
+                caseInsensitiveSet.add(normalize(term.sourceTerm, caseSensitive = false))
+            }
+        }
+
         return sources.indices.filterTo(linkedSetOf()) { index ->
             val source = sources[index]
-            candidates.any { term ->
-                normalize(source, term.caseSensitive) ==
-                    normalize(term.sourceTerm, term.caseSensitive)
-            }
+            (caseSensitiveSet.isNotEmpty() && normalize(source, caseSensitive = true) in caseSensitiveSet) ||
+                (caseInsensitiveSet.isNotEmpty() && normalize(source, caseSensitive = false) in caseInsensitiveSet)
         }
     }
 

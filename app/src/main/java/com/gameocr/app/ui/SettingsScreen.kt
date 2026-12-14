@@ -5298,6 +5298,14 @@ fun SettingsScreen(
                         downloading = paddleDownloading || backgroundModelDownloadActive,
                         modelReady = paddleModelReady,
                         modelVersion = paddleModelVersion,
+                        // 设备级选项：从初始设置读取，选中状态由 PaddleSection 自己持有，
+                        // 避免给这个巨型 SettingsScreen lambda 增加捕获变量（JVM 255 参数上限）。
+                        accelerator = initialSettings?.paddleOcrAccelerator
+                            ?: com.gameocr.app.data.PaddleOcrAccelerator.CPU,
+                        gpuModelReady = viewModel.isPaddleGpuModelReadyNow(paddleModelVersion),
+                        onAcceleratorChange = { accel ->
+                            launchSettingsWrite { viewModel.savePaddleOcrAccelerator(accel) }
+                        },
                         onModelVersionChange = { newVer ->
                             paddleModelVersion = newVer
                             paddleModelReady = false
@@ -5360,6 +5368,18 @@ fun SettingsScreen(
                         downloading = mangaOcrDownloading || backgroundModelDownloadActive,
                         modelReady = mangaOcrModelReady,
                         upgradeAvailable = mangaOcrUpgradeAvailable,
+                        accelerator = initialSettings?.paddleOcrAccelerator
+                            ?: com.gameocr.app.data.PaddleOcrAccelerator.CPU,
+                        detectorVersion = paddleModelVersion,
+                        accelStatus = viewModel.mangaOcrAccelStatusNow(paddleModelVersion),
+                        onAcceleratorChange = { accel ->
+                            launchSettingsWrite { viewModel.savePaddleOcrAccelerator(accel) }
+                        },
+                        onDetectorVersionChange = { newVer ->
+                            paddleModelVersion = newVer
+                            paddleModelReady = false
+                            launchSettingsWrite { viewModel.savePaddleModelVersion(newVer) }
+                        },
                         onDownload = {
                             requestModelDownload(context.getString(R.string.settings_manga_ocr_model_name)) {
                                 scope.launch {
@@ -9626,7 +9646,7 @@ private val SETTING_ITEMS: List<SearchEntry> = listOfNotNull(
         ),
     ),
     SearchEntry(SectionKeys.OCR, R.string.settings_section_ocr, R.string.settings_search_item_paddle_ai_studio, listOf("PP-OCRv6 Online", "Paddle AI Studio", "Access Token", "在线 OCR", "云端 OCR")),
-    SearchEntry(SectionKeys.OCR, R.string.settings_section_ocr, R.string.settings_search_item_paddle_download, listOf("ONNX", "v5", "v6", "PP-OCRv6", "V5_ESLAV", "eslav", "East Slavic", "Russian", "Korean", "东斯拉夫语", "俄语", "白俄罗斯语", "乌克兰语", "韩语", "模型", "model", "镜像", "mirror", "本地导入", "local import", "import", "导入", "delete", "删除")),
+    SearchEntry(SectionKeys.OCR, R.string.settings_section_ocr, R.string.settings_search_item_paddle_download, listOf("ONNX", "v5", "v6", "PP-OCRv6", "V5_ESLAV", "eslav", "East Slavic", "Russian", "Korean", "东斯拉夫语", "俄语", "白俄罗斯语", "乌克兰语", "韩语", "manga", "日漫", "漫画", "模型", "model", "镜像", "mirror", "本地导入", "local import", "import", "导入", "delete", "删除")),
     SearchEntry(SectionKeys.OCR, R.string.settings_section_ocr, R.string.settings_search_item_manga_ocr_download, listOf("manga", "manga-ocr", "日漫", "漫画", "竖排", "vertical", "ONNX", "模型", "model", "download", "下载", "本地导入", "local import", "import", "导入", "delete", "删除")),
     SearchEntry(SectionKeys.OCR, R.string.settings_section_ocr, R.string.settings_search_item_umi_ocr, listOf("umi", "Umi-OCR", "local http", "局域网", "本机", "PC", "1224", "api/ocr")),
     SearchEntry(SectionKeys.OCR, R.string.settings_section_ocr, R.string.settings_search_item_luna_ocr, listOf("luna", "LunaTranslator", "露娜", "local http", "局域网", "本机", "PC", "api/ocr")),
@@ -11958,6 +11978,9 @@ private fun PaddleSection(
     downloading: Boolean,
     modelReady: Boolean,
     modelVersion: com.gameocr.app.data.PaddleModelVersion,
+    accelerator: com.gameocr.app.data.PaddleOcrAccelerator,
+    gpuModelReady: Boolean,
+    onAcceleratorChange: (com.gameocr.app.data.PaddleOcrAccelerator) -> Unit,
     onModelVersionChange: (com.gameocr.app.data.PaddleModelVersion) -> Unit,
     onDownload: () -> Unit,
     onImport: (List<android.net.Uri>) -> Unit,
@@ -11966,6 +11989,10 @@ private fun PaddleSection(
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.GetMultipleContents()
     ) { uris -> if (uris.isNotEmpty()) onImport(uris) }
+    // 选中状态放在 Section 内部：不向 SettingsScreen 的巨型 lambda 增加捕获变量。
+    var selectedAccelerator by remember(accelerator) { mutableStateOf(accelerator) }
+    val gpuModelMissing = selectedAccelerator == com.gameocr.app.data.PaddleOcrAccelerator.GPU &&
+        com.gameocr.app.ocr.PaddleModelInstaller.supportsLiteRt(modelVersion) && !gpuModelReady
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         // 模型版本下拉选择
@@ -12024,6 +12051,61 @@ private fun PaddleSection(
                 }
             }
         }
+        // OCR 推理设备：CPU = ONNX；GPU = PP-OCRv6 small 的 LiteRT 模型。
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                stringResource(R.string.settings_paddle_accelerator_label),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            com.gameocr.app.data.PaddleOcrAccelerator.entries.forEach { option ->
+                FilterChip(
+                    selected = selectedAccelerator == option,
+                    onClick = {
+                        selectedAccelerator = option
+                        onAcceleratorChange(option)
+                    },
+                    label = {
+                        Text(
+                            stringResource(
+                                when (option) {
+                                    com.gameocr.app.data.PaddleOcrAccelerator.CPU ->
+                                        R.string.settings_paddle_accelerator_cpu
+                                    com.gameocr.app.data.PaddleOcrAccelerator.GPU ->
+                                        R.string.settings_paddle_accelerator_gpu
+                                }
+                            )
+                        )
+                    },
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+        }
+        Text(
+            stringResource(R.string.settings_paddle_accelerator_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        when {
+            selectedAccelerator == com.gameocr.app.data.PaddleOcrAccelerator.GPU &&
+                !com.gameocr.app.ocr.PaddleModelInstaller.supportsLiteRt(modelVersion) -> {
+                Text(
+                    stringResource(R.string.settings_paddle_gpu_version_unsupported),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            selectedAccelerator == com.gameocr.app.data.PaddleOcrAccelerator.GPU && !gpuModelReady -> {
+                Text(
+                    stringResource(R.string.settings_paddle_gpu_model_missing),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
         TextButton(onClick = { showSupportedLanguages = true }) {
             Text(
                 stringResource(
@@ -12068,19 +12150,22 @@ private fun PaddleSection(
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
-                enabled = downloadableModelDownloadEnabled(
-                    downloading = downloading,
-                    modelReady = modelReady,
-                ),
+                enabled = !downloading && (!modelReady || gpuModelMissing),
                 onClick = onDownload,
                 modifier = Modifier.weight(1f)
             ) {
-                Text(stringResource(
-                    if (downloading) R.string.settings_paddle_btn_processing else R.string.settings_paddle_btn_auto_download
-                ))
+                Text(
+                    stringResource(
+                        when {
+                            downloading -> R.string.settings_paddle_btn_processing
+                            gpuModelMissing -> R.string.settings_paddle_btn_download_gpu
+                            else -> R.string.settings_paddle_btn_auto_download
+                        }
+                    )
+                )
             }
             OutlinedButton(
-                enabled = downloadableModelImportEnabled(downloading, modelReady),
+                enabled = !downloading && (!modelReady || gpuModelMissing),
                 onClick = { importLauncher.launch("*/*") },
                 modifier = Modifier.weight(1f)
             ) { Text(stringResource(R.string.settings_paddle_btn_local_import)) }
@@ -12123,6 +12208,11 @@ private fun MangaOcrSection(
     modelReady: Boolean,
     /** Ready, but the optional faster-decoding file is missing: download and import fetch only it. */
     upgradeAvailable: Boolean,
+    accelerator: com.gameocr.app.data.PaddleOcrAccelerator,
+    detectorVersion: com.gameocr.app.data.PaddleModelVersion,
+    accelStatus: SettingsViewModel.MangaOcrAccelStatus,
+    onAcceleratorChange: (com.gameocr.app.data.PaddleOcrAccelerator) -> Unit,
+    onDetectorVersionChange: (com.gameocr.app.data.PaddleModelVersion) -> Unit,
     onDownload: () -> Unit,
     onImport: (List<android.net.Uri>) -> Unit,
     onDelete: () -> Unit
@@ -12132,10 +12222,87 @@ private fun MangaOcrSection(
     ) { uris -> if (uris.isNotEmpty()) onImport(uris) }
     // An upgrade reuses the missing-model actions: the installer skips files already installed.
     val actionsModelReady = modelReady && !upgradeAvailable
+    var selectedAccelerator by remember(accelerator) { mutableStateOf(accelerator) }
+    val effectiveDetector = if (detectorVersion == com.gameocr.app.data.PaddleModelVersion.V6_MANGA) {
+        com.gameocr.app.data.PaddleModelVersion.V6_MANGA
+    } else {
+        com.gameocr.app.data.PaddleModelVersion.V6_SMALL
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ModelVersionRow(stringResource(R.string.settings_manga_ocr_model_name))
-        // 模型描述已合并到 OCR 引擎选择那段 settings_ocr_intro 的 bullet 列表里；此处不再重复显示。
+        // 推理加速（CPU / GPU）：同步控制 DBNet 气泡检测与 manga-ocr 2025 LiteRT GPU ViT 编码器
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                stringResource(R.string.settings_paddle_accelerator_label),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            com.gameocr.app.data.PaddleOcrAccelerator.entries.forEach { option ->
+                FilterChip(
+                    selected = selectedAccelerator == option,
+                    onClick = {
+                        selectedAccelerator = option
+                        onAcceleratorChange(option)
+                    },
+                    label = {
+                        Text(
+                            stringResource(
+                                when (option) {
+                                    com.gameocr.app.data.PaddleOcrAccelerator.CPU ->
+                                        R.string.settings_paddle_accelerator_cpu
+                                    com.gameocr.app.data.PaddleOcrAccelerator.GPU ->
+                                        R.string.settings_paddle_accelerator_gpu
+                                }
+                            )
+                        )
+                    },
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+        }
+        // 气泡检测器版本：支持 PP-OCRv6 small 与 PP-OCRv6 manga
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                stringResource(R.string.settings_manga_ocr_detector_label),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            listOf(
+                com.gameocr.app.data.PaddleModelVersion.V6_SMALL,
+                com.gameocr.app.data.PaddleModelVersion.V6_MANGA,
+            ).forEach { ver ->
+                FilterChip(
+                    selected = effectiveDetector == ver,
+                    onClick = { onDetectorVersionChange(ver) },
+                    label = { Text(stringResource(ver.displayNameRes)) },
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+        }
+        val readyText = stringResource(R.string.settings_manga_ocr_accel_ready)
+        val missingText = stringResource(R.string.settings_manga_ocr_accel_missing)
+        Text(
+            stringResource(
+                R.string.settings_manga_ocr_accel_status_format,
+                if (accelStatus.gpuVitReady) readyText else missingText,
+                if (accelStatus.kvDraftReady) readyText else missingText,
+                if (accelStatus.detectorGpuReady) readyText else missingText,
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Text(
+            stringResource(R.string.settings_manga_ocr_accel_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
 
         Row(
             verticalAlignment = Alignment.CenterVertically,

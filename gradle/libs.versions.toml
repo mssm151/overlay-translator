@@ -35,6 +35,7 @@ coroutines = "1.9.0"
 timber = "5.0.1"
 shizuku = "13.1.5"
 onnxruntime = "1.28.2"
+litert = "2.2.0"
 
 junit = "4.13.2"
 androidxJunit = "1.2.1"
@@ -88,6 +89,8 @@ kotlinx-coroutines-play-services = { group = "org.jetbrains.kotlinx", name = "ko
 timber = { group = "com.jakewharton.timber", name = "timber", version.ref = "timber" }
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
 shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
+
+litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "androidxJunit" }

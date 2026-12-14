@@ -40,8 +40,11 @@ internal fun mangaTokenPrediction(
     }
 
     var denominator = 0.0
+    val threshold = bestLogit - 28f
     for (logit in logits) {
-        denominator += exp((logit - bestLogit).toDouble())
+        if (logit > threshold) {
+            denominator += exp((logit - bestLogit).toDouble())
+        }
     }
     val confidence = if (denominator.isFinite() && denominator > 0.0) {
         (1.0 / denominator).toFloat().coerceIn(0f, 1f)

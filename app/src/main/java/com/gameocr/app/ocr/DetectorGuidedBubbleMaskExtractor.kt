@@ -1,6 +1,9 @@
 package com.gameocr.app.ocr
 
 import com.gameocr.app.ocr.BubbleClusterer.IntRect
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -96,147 +99,262 @@ internal object DetectorGuidedBubbleMaskExtractor {
                 memberDetectionIndices[memberIndex] = detectionIndex
             }
         }
-        val scratch = BooleanArray(width * height)
         val unionMask = BooleanArray(width * height)
         val decisions = ArrayList<Decision>(boxDetections.size)
         val bubbleTiming = MangaMaskDebugAnalyzer.BubbleTiming()
-        val analyzerWorkspace = MangaMaskDebugAnalyzer.Workspace()
         var estimateNs = 0L
         var ellipseFallbackNs = 0L
         var maskIoNs = 0L
         var estimateCalls = 0
         var ellipseFallbackCalls = 0
-        val instanceMasks = boxDetections.mapIndexed { detectionIndex, detection ->
-            val members = membersByDetection[detectionIndex].orEmpty()
-            val detectorBounds = detection.toIntRect(width, height)
-            if (members.isEmpty()) {
-                val diagnostic = MangaMaskDebugAnalyzer.BubbleDiagnostic(
-                    roi = detectorBounds,
-                    accepted = false,
-                    confidence = 0f,
-                    reason = "detector_no_ocr_members",
-                    regionPixels = 0,
-                )
-                decisions += Decision(detectionIndex, emptyList(), diagnostic)
-                return@mapIndexed emptyInstanceMask(detectorBounds)
-            }
-            val memberBounds = members.map { polygons[it].bounds }
-            val contentBounds = union(memberBounds)
-            val estimateStartedAtNs = System.nanoTime()
-            estimateCalls++
-            val diagnostic = MangaMaskDebugAnalyzer.estimateBubbleInterior(
-                width = width,
-                height = height,
-                argb = argb,
-                polygons = polygons,
-                bubble = MangaMaskDebugAnalyzer.BubbleInput(
-                    contentBounds = contentBounds,
-                    memberIndices = members,
-                    searchBounds = paddedDetectorBounds(
-                        detectorBounds = detectorBounds,
-                        width = width,
-                        height = height,
-                    ),
-                    retrySearchBounds = paddedDetectorBounds(
-                        detectorBounds = detectorBounds,
-                        width = width,
-                        height = height,
-                        marginMultiplier = DETECTOR_ROI_RETRY_MARGIN_MULTIPLIER,
-                    ),
-                    useExactSearchBounds = true,
-                ),
-                output = scratch,
-                timing = bubbleTiming,
-                workspace = analyzerWorkspace,
-            )
-            estimateNs += System.nanoTime() - estimateStartedAtNs
-            if (!diagnostic.accepted) {
-                val clearStartedAtNs = System.nanoTime()
-                clear(scratch, width, diagnostic.roi)
-                maskIoNs += System.nanoTime() - clearStartedAtNs
-                val ellipseStartedAtNs = System.nanoTime()
-                ellipseFallbackCalls++
-                val ellipseFallback = buildEllipseFallback(
-                    detectorBounds = detectorBounds,
-                    polygons = members.map(polygons::get),
-                    failedDiagnostic = diagnostic,
-                )
-                ellipseFallbackNs += System.nanoTime() - ellipseStartedAtNs
-                if (ellipseFallback != null) {
-                    val recoveryStartedAtNs = System.nanoTime()
-                    estimateCalls++
-                    val recovered = MangaMaskDebugAnalyzer.estimateBubbleInterior(
-                        width = width,
-                        height = height,
-                        argb = argb,
-                        polygons = polygons,
-                        bubble = MangaMaskDebugAnalyzer.BubbleInput(
-                            contentBounds = contentBounds,
-                            memberIndices = members,
-                            searchBounds = detectorBounds,
-                            useExactSearchBounds = true,
-                            interiorConstraint = ellipseFallback.instanceMask,
-                        ),
-                        output = scratch,
-                        timing = bubbleTiming,
-                        workspace = analyzerWorkspace,
+
+        class WorkerOutput(
+            val mask: BubbleSegmentationPostprocessor.InstanceMask,
+            val decision: Decision,
+            val shouldMerge: Boolean,
+            val estimateNs: Long,
+            val ellipseFallbackNs: Long,
+            val maskIoNs: Long,
+            val estimateCalls: Int,
+            val ellipseFallbackCalls: Int,
+        )
+
+        fun runPartition(indices: List<Int>): Pair<List<Pair<Int, WorkerOutput>>, MangaMaskDebugAnalyzer.BubbleTiming> {
+            val scratch = BooleanArray(width * height)
+            val workspace = MangaMaskDebugAnalyzer.Workspace()
+            val localTiming = MangaMaskDebugAnalyzer.BubbleTiming()
+            val outputs = ArrayList<Pair<Int, WorkerOutput>>(indices.size)
+            for (detectionIndex in indices) {
+                val detection = boxDetections[detectionIndex]
+                val members = membersByDetection[detectionIndex].orEmpty()
+                val detectorBounds = detection.toIntRect(width, height)
+                if (members.isEmpty()) {
+                    val diagnostic = MangaMaskDebugAnalyzer.BubbleDiagnostic(
+                        roi = detectorBounds,
+                        accepted = false,
+                        confidence = 0f,
+                        reason = "detector_no_ocr_members",
+                        regionPixels = 0,
                     )
-                    estimateNs += System.nanoTime() - recoveryStartedAtNs
-                    if (recovered.accepted) {
-                        val materializeStartedAtNs = System.nanoTime()
-                        val crop = cropMask(scratch, width, height, recovered.roi)
-                        mergeIntoUnion(crop, unionMask, width)
-                        clear(scratch, width, recovered.roi)
-                        maskIoNs += System.nanoTime() - materializeStartedAtNs
-                        decisions += Decision(
-                            detectionIndex = detectionIndex,
-                            memberIndices = members,
-                            diagnostic = recovered.copy(
-                                confidence = detection.confidence * recovered.memberCoverage,
-                                reason = "accepted_detector_constrained_interior",
-                            ),
-                            recoverySourceReason = diagnostic.reason,
-                        )
-                        return@mapIndexed crop
-                    }
-                    clear(scratch, width, recovered.roi)
-                    val mergeStartedAtNs = System.nanoTime()
-                    mergeIntoUnion(
-                        instanceMask = ellipseFallback.instanceMask,
-                        unionMask = unionMask,
-                        unionWidth = width,
+                    outputs += detectionIndex to WorkerOutput(
+                        mask = emptyInstanceMask(detectorBounds),
+                        decision = Decision(detectionIndex, emptyList(), diagnostic),
+                        shouldMerge = false,
+                        estimateNs = 0L,
+                        ellipseFallbackNs = 0L,
+                        maskIoNs = 0L,
+                        estimateCalls = 0,
+                        ellipseFallbackCalls = 0,
                     )
-                    maskIoNs += System.nanoTime() - mergeStartedAtNs
-                    decisions += Decision(
-                        detectionIndex = detectionIndex,
-                        memberIndices = members,
-                        diagnostic = diagnostic.copy(
-                            roi = detectorBounds,
-                            accepted = true,
-                            confidence = detection.confidence * ellipseFallback.memberCoverage,
-                            reason = "accepted_ellipse_fallback",
-                            regionPixels = ellipseFallback.pixelCount,
-                            memberCoverage = ellipseFallback.memberCoverage,
-                        ),
-                        recoverySourceReason = diagnostic.reason,
-                    )
-                    return@mapIndexed ellipseFallback.instanceMask
+                    continue
                 }
-                decisions += Decision(detectionIndex, members, diagnostic)
-                return@mapIndexed emptyInstanceMask(detectorBounds)
+                var localEstimateNs = 0L
+                var localEllipseNs = 0L
+                var localMaskIoNs = 0L
+                var localEstimateCalls = 0
+                var localEllipseCalls = 0
+
+                val memberBounds = members.map { polygons[it].bounds }
+                val contentBounds = union(memberBounds)
+                val estimateStartedAtNs = System.nanoTime()
+                localEstimateCalls++
+                val diagnostic = MangaMaskDebugAnalyzer.estimateBubbleInterior(
+                    width = width,
+                    height = height,
+                    argb = argb,
+                    polygons = polygons,
+                    bubble = MangaMaskDebugAnalyzer.BubbleInput(
+                        contentBounds = contentBounds,
+                        memberIndices = members,
+                        searchBounds = paddedDetectorBounds(
+                            detectorBounds = detectorBounds,
+                            width = width,
+                            height = height,
+                        ),
+                        retrySearchBounds = paddedDetectorBounds(
+                            detectorBounds = detectorBounds,
+                            width = width,
+                            height = height,
+                            marginMultiplier = DETECTOR_ROI_RETRY_MARGIN_MULTIPLIER,
+                        ),
+                        useExactSearchBounds = true,
+                    ),
+                    output = scratch,
+                    timing = localTiming,
+                    workspace = workspace,
+                )
+                localEstimateNs += System.nanoTime() - estimateStartedAtNs
+                if (!diagnostic.accepted) {
+                    val clearStartedAtNs = System.nanoTime()
+                    clear(scratch, width, diagnostic.roi)
+                    localMaskIoNs += System.nanoTime() - clearStartedAtNs
+                    val ellipseStartedAtNs = System.nanoTime()
+                    localEllipseCalls++
+                    val ellipseFallback = buildEllipseFallback(
+                        detectorBounds = detectorBounds,
+                        polygons = members.map(polygons::get),
+                        failedDiagnostic = diagnostic,
+                    )
+                    localEllipseNs += System.nanoTime() - ellipseStartedAtNs
+                    if (ellipseFallback != null) {
+                        val recoveryStartedAtNs = System.nanoTime()
+                        localEstimateCalls++
+                        val recovered = MangaMaskDebugAnalyzer.estimateBubbleInterior(
+                            width = width,
+                            height = height,
+                            argb = argb,
+                            polygons = polygons,
+                            bubble = MangaMaskDebugAnalyzer.BubbleInput(
+                                contentBounds = contentBounds,
+                                memberIndices = members,
+                                searchBounds = detectorBounds,
+                                useExactSearchBounds = true,
+                                interiorConstraint = ellipseFallback.instanceMask,
+                            ),
+                            output = scratch,
+                            timing = localTiming,
+                            workspace = workspace,
+                        )
+                        localEstimateNs += System.nanoTime() - recoveryStartedAtNs
+                        if (recovered.accepted) {
+                            val materializeStartedAtNs = System.nanoTime()
+                            val crop = cropMask(scratch, width, height, recovered.roi)
+                            clear(scratch, width, recovered.roi)
+                            localMaskIoNs += System.nanoTime() - materializeStartedAtNs
+                            outputs += detectionIndex to WorkerOutput(
+                                mask = crop,
+                                decision = Decision(
+                                    detectionIndex = detectionIndex,
+                                    memberIndices = members,
+                                    diagnostic = recovered.copy(
+                                        confidence = detection.confidence * recovered.memberCoverage,
+                                        reason = "accepted_detector_constrained_interior",
+                                    ),
+                                    recoverySourceReason = diagnostic.reason,
+                                ),
+                                shouldMerge = true,
+                                estimateNs = localEstimateNs,
+                                ellipseFallbackNs = localEllipseNs,
+                                maskIoNs = localMaskIoNs,
+                                estimateCalls = localEstimateCalls,
+                                ellipseFallbackCalls = localEllipseCalls,
+                            )
+                            continue
+                        }
+                        clear(scratch, width, recovered.roi)
+                        outputs += detectionIndex to WorkerOutput(
+                            mask = ellipseFallback.instanceMask,
+                            decision = Decision(
+                                detectionIndex = detectionIndex,
+                                memberIndices = members,
+                                diagnostic = diagnostic.copy(
+                                    roi = detectorBounds,
+                                    accepted = true,
+                                    confidence = detection.confidence * ellipseFallback.memberCoverage,
+                                    reason = "accepted_ellipse_fallback",
+                                    regionPixels = ellipseFallback.pixelCount,
+                                    memberCoverage = ellipseFallback.memberCoverage,
+                                ),
+                                recoverySourceReason = diagnostic.reason,
+                            ),
+                            shouldMerge = true,
+                            estimateNs = localEstimateNs,
+                            ellipseFallbackNs = localEllipseNs,
+                            maskIoNs = localMaskIoNs,
+                            estimateCalls = localEstimateCalls,
+                            ellipseFallbackCalls = localEllipseCalls,
+                        )
+                        continue
+                    }
+                    outputs += detectionIndex to WorkerOutput(
+                        mask = emptyInstanceMask(detectorBounds),
+                        decision = Decision(detectionIndex, members, diagnostic),
+                        shouldMerge = false,
+                        estimateNs = localEstimateNs,
+                        ellipseFallbackNs = localEllipseNs,
+                        maskIoNs = localMaskIoNs,
+                        estimateCalls = localEstimateCalls,
+                        ellipseFallbackCalls = localEllipseCalls,
+                    )
+                    continue
+                }
+                val materializeStartedAtNs = System.nanoTime()
+                val crop = cropMask(
+                    source = scratch,
+                    sourceWidth = width,
+                    sourceHeight = height,
+                    bounds = diagnostic.roi,
+                )
+                clear(scratch, width, diagnostic.roi)
+                localMaskIoNs += System.nanoTime() - materializeStartedAtNs
+                outputs += detectionIndex to WorkerOutput(
+                    mask = crop,
+                    decision = Decision(detectionIndex, members, diagnostic),
+                    shouldMerge = true,
+                    estimateNs = localEstimateNs,
+                    ellipseFallbackNs = localEllipseNs,
+                    maskIoNs = localMaskIoNs,
+                    estimateCalls = localEstimateCalls,
+                    ellipseFallbackCalls = localEllipseCalls,
+                )
             }
-            decisions += Decision(detectionIndex, members, diagnostic)
-            val materializeStartedAtNs = System.nanoTime()
-            val crop = cropMask(
-                source = scratch,
-                sourceWidth = width,
-                sourceHeight = height,
-                bounds = diagnostic.roi,
-            )
-            mergeIntoUnion(crop, unionMask, width)
-            clear(scratch, width, diagnostic.roi)
-            maskIoNs += System.nanoTime() - materializeStartedAtNs
-            crop
+            return outputs to localTiming
+        }
+
+        val workerCount = minOf(MAX_PARALLEL_WORKERS, boxDetections.size)
+        val orderedOutputs = arrayOfNulls<WorkerOutput>(boxDetections.size)
+        val workerTimings = ArrayList<MangaMaskDebugAnalyzer.BubbleTiming>(workerCount)
+        if (workerCount <= 1) {
+            val (results, localTiming) = runPartition(boxDetections.indices.toList())
+            results.forEach { (idx, output) -> orderedOutputs[idx] = output }
+            workerTimings += localTiming
+        } else {
+            val partitions = Array(workerCount) { ArrayList<Int>() }
+            for (idx in boxDetections.indices) {
+                partitions[idx % workerCount] += idx
+            }
+            val futures = (1 until workerCount).map { slot ->
+                maskWorkerPool.submit(Callable { runPartition(partitions[slot]) })
+            }
+            val (mainResults, mainTiming) = runPartition(partitions[0])
+            mainResults.forEach { (idx, output) -> orderedOutputs[idx] = output }
+            workerTimings += mainTiming
+            for (future in futures) {
+                val (partResults, partTiming) = try {
+                    future.get()
+                } catch (e: ExecutionException) {
+                    throw e.cause ?: e
+                }
+                partResults.forEach { (idx, output) -> orderedOutputs[idx] = output }
+                workerTimings += partTiming
+            }
+        }
+
+        for (t in workerTimings) {
+            bubbleTiming.backgroundNs += t.backgroundNs
+            bubbleTiming.luminanceNs += t.luminanceNs
+            bubbleTiming.candidateBuildNs += t.candidateBuildNs
+            bubbleTiming.seedNs += t.seedNs
+            bubbleTiming.floodNs += t.floodNs
+            bubbleTiming.edgeNs += t.edgeNs
+            bubbleTiming.fillNs += t.fillNs
+            bubbleTiming.coverageAndCopyNs += t.coverageAndCopyNs
+        }
+        val instanceMasks = ArrayList<BubbleSegmentationPostprocessor.InstanceMask>(boxDetections.size)
+        for (idx in boxDetections.indices) {
+            val out = checkNotNull(orderedOutputs[idx])
+            decisions += out.decision
+            estimateNs += out.estimateNs
+            ellipseFallbackNs += out.ellipseFallbackNs
+            maskIoNs += out.maskIoNs
+            estimateCalls += out.estimateCalls
+            ellipseFallbackCalls += out.ellipseFallbackCalls
+            if (out.shouldMerge) {
+                val mergeStartedAtNs = System.nanoTime()
+                mergeIntoUnion(out.mask, unionMask, width)
+                maskIoNs += System.nanoTime() - mergeStartedAtNs
+            }
+            instanceMasks += out.mask
         }
         val totalNs = System.nanoTime() - startedAtNs
         val otherNs = (
@@ -588,4 +706,12 @@ internal object DetectorGuidedBubbleMaskExtractor {
     private const val MAX_DETECTOR_ROI_MARGIN_PX = 24
     private const val DETECTOR_ROI_RETRY_MARGIN_MULTIPLIER = 2
     private const val MAX_DETECTOR_ROI_RETRY_MARGIN_PX = 48
+    private const val MAX_PARALLEL_WORKERS = 4
+
+    private val maskWorkerPool by lazy {
+        val threads = (MAX_PARALLEL_WORKERS - 1).coerceAtLeast(1)
+        Executors.newFixedThreadPool(threads) { runnable ->
+            Thread(runnable, "manga-mask-worker").apply { isDaemon = true }
+        }
+    }
 }

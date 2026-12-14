@@ -68,29 +68,72 @@ class ForegroundAppResolver @Inject constructor(
     @ApplicationContext private val context: Context,
 ) {
     @Volatile private var accessibilityApp: ForegroundApp? = null
+    @Volatile private var cachedUsageAccess: Pair<Long, Boolean>? = null
+    @Volatile private var cachedResolution: CachedResolution? = null
+
+    private data class CachedResolution(
+        val mode: ForegroundAppDetectionMode,
+        val capturedAtMs: Long,
+        val result: ForegroundApp?,
+    )
 
     fun recordAccessibilityPackage(packageName: CharSequence?) {
         val candidate = packageName?.toString().orEmpty()
         if (!isCandidate(candidate)) return
         accessibilityApp = app(candidate, System.currentTimeMillis(), ForegroundAppSource.ACCESSIBILITY)
+        cachedResolution = null
     }
 
-    suspend fun resolve(mode: ForegroundAppDetectionMode): ForegroundApp? = withContext(Dispatchers.IO) {
-        ForegroundAppSelectionPolicy.select(
-            mode = mode,
-            accessibility = accessibilityApp?.takeIf { isCandidate(it.packageName) },
-            usageAccess = if (hasUsageAccess()) latestUsageApp() else null,
-        )
+    suspend fun resolve(mode: ForegroundAppDetectionMode): ForegroundApp? {
+        if (mode == ForegroundAppDetectionMode.DISABLED) return null
+        if (mode == ForegroundAppDetectionMode.ACCESSIBILITY) {
+            return accessibilityApp?.takeIf { isCandidate(it.packageName) }
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        cachedResolution?.let { cached ->
+            if (cached.mode == mode && now - cached.capturedAtMs <= RESOLUTION_CACHE_TTL_MS) {
+                return cached.result
+            }
+        }
+        return withContext(Dispatchers.IO) {
+            val resolved = ForegroundAppSelectionPolicy.select(
+                mode = mode,
+                accessibility = accessibilityApp?.takeIf { isCandidate(it.packageName) },
+                usageAccess = if (hasUsageAccessCached()) latestUsageApp() else null,
+            )
+            cachedResolution = CachedResolution(mode, android.os.SystemClock.elapsedRealtime(), resolved)
+            resolved
+        }
     }
 
     fun hasUsageAccess(): Boolean {
-        return isUsageAccessGranted(context)
+        val granted = isUsageAccessGranted(context)
+        cachedUsageAccess = android.os.SystemClock.elapsedRealtime() to granted
+        return granted
+    }
+
+    private fun hasUsageAccessCached(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        cachedUsageAccess?.let { (atMs, granted) ->
+            if (now - atMs <= USAGE_ACCESS_CACHE_TTL_MS) return granted
+        }
+        return hasUsageAccess()
     }
 
     private fun latestUsageApp(): ForegroundApp? {
         val usage = context.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
         val now = System.currentTimeMillis()
-        val events = usage.queryEvents(now - USAGE_LOOKBACK_MS, now)
+        // Query a short recent window first (5 min) to avoid scanning 24h of system events over Binder IPC.
+        return queryLatestUsageApp(usage, now - FAST_USAGE_LOOKBACK_MS, now)
+            ?: queryLatestUsageApp(usage, now - USAGE_LOOKBACK_MS, now)
+    }
+
+    private fun queryLatestUsageApp(
+        usage: UsageStatsManager,
+        beginTime: Long,
+        endTime: Long,
+    ): ForegroundApp? {
+        val events = usage.queryEvents(beginTime, endTime)
         val event = UsageEvents.Event()
         // A day of events can hold hundreds of resumes. Resolve the launcher once and build the
         // labelled app only for the winner; both lookups are PackageManager IPCs.
@@ -139,7 +182,10 @@ class ForegroundAppResolver @Inject constructor(
     }.getOrNull()
 
     private companion object {
+        const val FAST_USAGE_LOOKBACK_MS = 5L * 60L * 1000L
         const val USAGE_LOOKBACK_MS = 24L * 60L * 60L * 1000L
+        const val RESOLUTION_CACHE_TTL_MS = 3_000L
+        const val USAGE_ACCESS_CACHE_TTL_MS = 10_000L
         val SYSTEM_PACKAGES = setOf(
             "com.android.systemui",
             "com.android.permissioncontroller",

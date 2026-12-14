@@ -754,6 +754,9 @@
     <string name="paddle_version_v6_full_languages">الصينية المبسطة، الصينية التقليدية، الإنجليزية، اليابانية، الفرنسية، الألمانية، الإيطالية، الإسبانية، البرتغالية، الهولندية، البولندية، الرومانية، التشيكية، السويدية، النرويجية، الدنماركية، الفنلندية، المجرية، التركية، الفيتنامية، الإندونيسية، الماليزية، الأذرية، الأفريقانية، البوسنية، الكرواتية، الويلزية، الإستونية، الأيرلندية، الأيسلندية، الكردية، الليتوانية، اللاتفية، المالطية، الماورية، الأوكسيتانية، السلوفاكية، السلوفينية، الألبانية، السواحيلية، التاغالوغية، الأوزبكية، اللاتينية، الصربية (اللاتينية)، الكتالونية، الباسكية، الجاليكية، اللوكسمبورغية، الرومانية، الكيشوا</string>
     <string name="paddle_version_v6_medium">PP-OCRv6 متوسط</string>
     <string name="paddle_version_v6_medium_desc">~132 ميجابايت ~34.5 مليون معامل 50 لغة</string>
+    <string name="paddle_version_v6_manga">PP-OCRv6 مانغا</string>
+    <string name="paddle_version_v6_manga_desc">~23 ميجابايت ضبط دقيق للمانغا اليابانية</string>
+    <string name="paddle_version_v6_manga_languages">اليابانية (المانغا والنص العمودي)</string>
     <string name="paddle_version_v6_small">PP-OCRv6 صغير</string>
     <string name="paddle_version_v6_small_desc">~30 ميجابايت ~7.7 مليون معامل 50 لغة</string>
     <string name="paddle_version_v6_tiny">PP-OCRv6 صغير جداً</string>

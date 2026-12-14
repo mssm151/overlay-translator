@@ -288,34 +288,49 @@ class TranslationGlossaryRepository @Inject constructor(
     @ApplicationContext private val context: Context? = null,
 ) {
     private val presetSeedMutex = Mutex()
+    @Volatile private var presetSeeded = false
+    @Volatile private var cachedEnabledTerms: List<GlossaryTermEntity>? = null
 
     fun observeAll(): Flow<List<GlossaryTermEntity>> = dao.observeAll()
 
     suspend fun listAll(): List<GlossaryTermEntity> = dao.listAll()
 
-    suspend fun listEnabled(): List<GlossaryTermEntity> = dao.listEnabled()
+    suspend fun listEnabled(): List<GlossaryTermEntity> =
+        cachedEnabledTerms ?: dao.listEnabled().also { cachedEnabledTerms = it }
 
-    suspend fun ensureSourcePreservationPresets() = presetSeedMutex.withLock {
-        val appContext = context ?: return@withLock
-        val prefs = appContext.getSharedPreferences(SOURCE_PRESERVATION_PREFS, Context.MODE_PRIVATE)
-        if (prefs.getBoolean(SOURCE_PRESERVATION_SEED_V1, false)) return@withLock
-        val terms = appContext.assets.open(SOURCE_PRESERVATION_ASSET).bufferedReader().useLines { lines ->
-            lines.map(String::trim)
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .distinct()
-                .map { source ->
-                    GlossaryTermEntity(
-                        sourceLang = "ja",
-                        targetLang = SOURCE_PRESERVATION_TARGET,
-                        sourceTerm = source,
-                        targetTerm = source,
-                        category = GlossaryTermCategory.PRESERVE_SOURCE,
-                    )
-                }
-                .toList()
+    suspend fun ensureSourcePreservationPresets() {
+        if (presetSeeded) return
+        presetSeedMutex.withLock {
+            if (presetSeeded) return@withLock
+            val appContext = context ?: run {
+                presetSeeded = true
+                return@withLock
+            }
+            val prefs = appContext.getSharedPreferences(SOURCE_PRESERVATION_PREFS, Context.MODE_PRIVATE)
+            if (prefs.getBoolean(SOURCE_PRESERVATION_SEED_V1, false)) {
+                presetSeeded = true
+                return@withLock
+            }
+            val terms = appContext.assets.open(SOURCE_PRESERVATION_ASSET).bufferedReader().useLines { lines ->
+                lines.map(String::trim)
+                    .filter { it.isNotEmpty() && !it.startsWith("#") }
+                    .distinct()
+                    .map { source ->
+                        GlossaryTermEntity(
+                            sourceLang = "ja",
+                            targetLang = SOURCE_PRESERVATION_TARGET,
+                            sourceTerm = source,
+                            targetTerm = source,
+                            category = GlossaryTermCategory.PRESERVE_SOURCE,
+                        )
+                    }
+                    .toList()
+            }
+            dao.importTermsAtomically(terms)
+            cachedEnabledTerms = null
+            prefs.edit().putBoolean(SOURCE_PRESERVATION_SEED_V1, true).apply()
+            presetSeeded = true
         }
-        dao.importTermsAtomically(terms)
-        prefs.edit().putBoolean(SOURCE_PRESERVATION_SEED_V1, true).apply()
     }
 
     suspend fun matchingTerms(
@@ -328,7 +343,7 @@ class TranslationGlossaryRepository @Inject constructor(
         sourceLang = sourceLang,
         targetLang = targetLang,
         packageName = packageName,
-        terms = dao.listEnabled(),
+        terms = listEnabled(),
     )
 
     suspend fun upsert(term: GlossaryTermEntity): Long {
@@ -352,9 +367,10 @@ class TranslationGlossaryRepository @Inject constructor(
             updatedAtMs = now,
         )
         return if (normalized.id == 0L) {
-            dao.insert(normalized)
+            dao.insert(normalized).also { cachedEnabledTerms = null }
         } else {
             dao.update(normalized)
+            cachedEnabledTerms = null
             normalized.id
         }
     }
@@ -386,13 +402,16 @@ class TranslationGlossaryRepository @Inject constructor(
             originalId = term.id,
             conflictingId = conflict.id,
             replacement = replacement,
-        )
+        ).also { cachedEnabledTerms = null }
     }
 
-    suspend fun delete(id: Long) = dao.delete(id)
+    suspend fun delete(id: Long) {
+        dao.delete(id)
+        cachedEnabledTerms = null
+    }
 
     suspend fun importTerms(terms: List<GlossaryTermEntity>): Int =
-        dao.importTermsAtomically(terms.map { it.copy(id = 0) })
+        dao.importTermsAtomically(terms.map { it.copy(id = 0) }).also { cachedEnabledTerms = null }
 
     suspend fun importUserTerms(
         terms: List<GlossaryTermEntity>,
@@ -400,9 +419,12 @@ class TranslationGlossaryRepository @Inject constructor(
     ): GlossaryImportCommitResult = dao.importUserTermsAtomically(
         terms = terms.map { it.copy(id = 0) },
         conflictPolicy = conflictPolicy,
-    )
+    ).also { cachedEnabledTerms = null }
 
-    suspend fun restoreTerms(terms: List<GlossaryTermEntity>) = dao.replaceAllAtomically(terms)
+    suspend fun restoreTerms(terms: List<GlossaryTermEntity>) {
+        dao.replaceAllAtomically(terms)
+        cachedEnabledTerms = null
+    }
 
     private companion object {
         const val SOURCE_PRESERVATION_PREFS = "source_preservation_presets"

@@ -20,6 +20,7 @@ import com.gameocr.app.R
 import com.gameocr.app.data.LogRepository
 import com.gameocr.app.data.MangaOcrAdvancedSettingsPolicy
 import com.gameocr.app.data.OcrEngineKind
+import com.gameocr.app.data.PaddleOcrAccelerator
 import com.gameocr.app.data.Settings
 import com.gameocr.app.data.adaptiveOverlayActive
 import com.gameocr.app.data.dbnetUnclipRatioFor
@@ -34,6 +35,7 @@ import com.gameocr.app.util.InferenceTiming
 import com.gameocr.app.util.ReusableDirectBufferPool
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
+import kotlin.math.roundToInt
 import javax.inject.Singleton
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -95,6 +97,16 @@ class MangaOcrEngine @Inject constructor(
     private var draftSessionOptions: OrtSession.SessionOptions? = null
     /** Length and modification time of the draft file last tried, so a failed load is not retried per capture. */
     private var draftLoadStamp: Pair<Long, Long>? = null
+    /** Optional KV-cached int8 draft decoder; preferred over [draftSession] when installed. */
+    private var kvDraftDecoder: MangaKvDraftDecoder? = null
+    private var kvCrossSession: OrtSession? = null
+    private var kvCrossSessionOptions: OrtSession.SessionOptions? = null
+    private var kvStepSession: OrtSession? = null
+    private var kvStepSessionOptions: OrtSession.SessionOptions? = null
+    private var kvDraftLoadStamp: Pair<Long, Long>? = null
+    /** Optional LiteRT GPU ViT encoder; null falls back to ONNX CPU encoder. */
+    private var liteRtEncoder: LiteRtMangaEncoder? = null
+    private var liteRtEncoderLoadStamp: Pair<Long, Long>? = null
     @Volatile private var inferenceWarmupCompleted = false
     private var id2tok: Array<String> = emptyArray()
     private val directBufferPool = ReusableDirectBufferPool(
@@ -110,7 +122,7 @@ class MangaOcrEngine @Inject constructor(
     private var decInputIdsName: String = "input_ids"
     private var decHiddenName: String = "encoder_hidden_states"
     private val availableProcessors by lazy { CpuThreadPolicy.availableProcessors() }
-    private val ortThreads by lazy { CpuThreadPolicy.select(availableProcessors) }
+    private val ortThreads by lazy { CpuThreadPolicy.performanceCoreThreads() }
 
     override suspend fun recognize(bitmap: Bitmap, kind: OcrEngineKind): List<TextBlock> {
         return recognize(bitmap, kind, settingsRepository.get())
@@ -127,8 +139,11 @@ class MangaOcrEngine @Inject constructor(
         val mangaReadyMs = InferenceTiming.elapsedMs(mangaReadyStartedAt, SystemClock.elapsedRealtime())
         // DBNet 也得就绪。Paddle 和 manga-ocr 都未就绪时分别抛各自的 ModelNotReadyException
         val paddleReadyStartedAt = SystemClock.elapsedRealtime()
-        paddle.ensureReady(settings.paddleModelVersion)
+        paddle.ensureReady(settings.paddleModelVersion, settings.paddleOcrAccelerator)
         val paddleReadyMs = InferenceTiming.elapsedMs(paddleReadyStartedAt, SystemClock.elapsedRealtime())
+        if (settings.paddleOcrAccelerator == PaddleOcrAccelerator.GPU) {
+            ensureLiteRtEncoderReady()
+        }
         val results = withContext(Dispatchers.Default) {
             traceSection(MangaOcrTracePolicy.sectionName(MangaOcrTraceStage.RUN)) {
                 runFull(bitmap, settings)
@@ -222,8 +237,13 @@ class MangaOcrEngine @Inject constructor(
         if (encSession != null && decSession != null) {
             // The draft decoder may have been downloaded after the engine became ready.
             val e = env
-            if (BuildConfig.MANGA_OCR_SPECULATIVE && e != null && draftSession == null) {
-                loadDraftDecoder(e, installer.installedDraftDecoder())
+            if (BuildConfig.MANGA_OCR_SPECULATIVE && e != null) {
+                if (kvDraftDecoder == null) {
+                    loadKvDraftDecoder(e, installer.installedKvDraftDecoder())
+                }
+                if (kvDraftDecoder == null && draftSession == null) {
+                    loadDraftDecoder(e, installer.installedDraftDecoder())
+                }
             }
             return@withLock
         }
@@ -266,7 +286,10 @@ class MangaOcrEngine @Inject constructor(
         decSession = dec
         encSessionOptions = encLoaded.options
         decSessionOptions = decLoaded.options
-        loadDraftDecoder(e, files.draftDecoder)
+        loadKvDraftDecoder(e, installer.installedKvDraftDecoder())
+        if (kvDraftDecoder == null) {
+            loadDraftDecoder(e, files.draftDecoder)
+        }
         Timber.i(
             "MangaOcr ready: enc=%dKB dec=%dKB vocab=%d encCache=%s decCache=%s encOut=%s decIn=%s decHidden=%s",
             files.encoder.length() / 1024, files.decoder.length() / 1024, tokens.size,
@@ -320,6 +343,81 @@ class MangaOcrEngine @Inject constructor(
         )
     }
 
+    /**
+     * Loads the optional KV-cached int8 draft decoder pair when installed. Any failure falls back
+     * cleanly to the non-KV int8 draft decoder or FP32 reference decoder.
+     */
+    private fun loadKvDraftDecoder(
+        environment: OrtEnvironment,
+        files: MangaOcrModelInstaller.KvDraftDecoderFiles?,
+    ) {
+        if (!BuildConfig.MANGA_OCR_SPECULATIVE || files == null || kvDraftDecoder != null) return
+        val stamp = files.stamp
+        if (kvDraftLoadStamp == stamp) return
+        kvDraftLoadStamp = stamp
+        val crossLoaded = try {
+            createSessionWithOptimizedCache(environment, files.crossKv, "draft_cross_kv")
+        } catch (failure: Exception) {
+            Timber.w(failure, "MangaOcr KV cross-attention draft failed to load; falling back")
+            return
+        }
+        val stepLoaded = try {
+            createSessionWithOptimizedCache(environment, files.stepKv, "draft_step_kv")
+        } catch (failure: Exception) {
+            Timber.w(failure, "MangaOcr KV step draft failed to load; falling back")
+            runCatching { crossLoaded.session.close() }
+            runCatching { crossLoaded.options.close() }
+            return
+        }
+        kvCrossSession = crossLoaded.session
+        kvCrossSessionOptions = crossLoaded.options
+        kvStepSession = stepLoaded.session
+        kvStepSessionOptions = stepLoaded.options
+        kvDraftDecoder = MangaKvDraftDecoder(
+            environment = environment,
+            crossKvSession = crossLoaded.session,
+            stepKvSession = stepLoaded.session,
+            maxTokens = MAX_TOKENS,
+            endTokenId = SEP_ID,
+        )
+        Timber.tag(PERF_TAG).i(
+            "kvDraft ready crossMs=%d stepMs=%d crossCache=%s stepCache=%s crossKb=%d stepKb=%d",
+            crossLoaded.createMs,
+            stepLoaded.createMs,
+            crossLoaded.cacheHit,
+            stepLoaded.cacheHit,
+            files.crossKv.length() / 1024,
+            files.stepKv.length() / 1024,
+        )
+    }
+
+    private suspend fun ensureLiteRtEncoderReady(): LiteRtMangaEncoder? = initLock.withLock {
+        liteRtEncoder?.let { return@withLock it }
+        val files = installer.installedLiteRtEncoders() ?: return@withLock null
+        val stamp = files.stamp
+        if (liteRtEncoderLoadStamp == stamp) return@withLock null
+        liteRtEncoderLoadStamp = stamp
+        val startedAt = SystemClock.elapsedRealtime()
+        val encoder = try {
+            LiteRtMangaEncoder(
+                b1File = files.b1,
+                b4File = files.b4,
+                cacheDir = File(context.cacheDir, "litert_manga_gpu"),
+            ).also { it.prewarm() }
+        } catch (failure: Throwable) {
+            Timber.w(failure, "LiteRT GPU manga-ocr encoder failed to initialize; falling back to ONNX CPU")
+            return@withLock null
+        }
+        liteRtEncoder = encoder
+        Timber.tag(PERF_TAG).i(
+            "liteRtEncoder ready createMs=%d b1=%s b4=%s",
+            InferenceTiming.elapsedMs(startedAt, SystemClock.elapsedRealtime()),
+            files.b1 != null,
+            files.b4 != null,
+        )
+        encoder
+    }
+
     suspend fun prewarm() {
         val startedAt = SystemClock.elapsedRealtime()
         val settingsStartedAt = SystemClock.elapsedRealtime()
@@ -329,8 +427,11 @@ class MangaOcrEngine @Inject constructor(
         ensureReady()
         val mangaMs = InferenceTiming.elapsedMs(mangaStartedAt, SystemClock.elapsedRealtime())
         val paddleStartedAt = SystemClock.elapsedRealtime()
-        paddle.ensureReady(settings.paddleModelVersion)
+        paddle.ensureReady(settings.paddleModelVersion, settings.paddleOcrAccelerator)
         val paddleMs = InferenceTiming.elapsedMs(paddleStartedAt, SystemClock.elapsedRealtime())
+        if (settings.paddleOcrAccelerator == PaddleOcrAccelerator.GPU) {
+            ensureLiteRtEncoderReady()
+        }
         val displayMetrics = context.resources.displayMetrics
         val plan = MangaOcrStartupPolicy.inferenceWarmupPlan(
             screenWidth = displayMetrics.widthPixels,
@@ -690,11 +791,44 @@ class MangaOcrEngine @Inject constructor(
         } else {
             null
         }
+        // Pixel read + panel separator scan depend only on the bitmap, so overlap them with DBNet + boxDetector.
+        val framePixelsDeferred = if (shapeAwareFrameDecision.analyzeFrame) {
+            async(Dispatchers.Default) {
+                IntArray(bitmap.width * bitmap.height).also {
+                    bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                }
+            }
+        } else {
+            null
+        }
+        // Overlap panel separator scan with DBNet ONLY when RT-DETR is not competing for CPU cores;
+        // when RT-DETR is active, start panel scan right after RT-DETR finishes so it overlaps with
+        // shape mask extraction instead of starving RT-DETR's ORT thread pool.
+        val panelSeparatorsDeferred = if (framePixelsDeferred != null && boxDetection == null) {
+            async(Dispatchers.Default) {
+                val pixels = framePixelsDeferred.await()
+                val scanStartedAt = SystemClock.elapsedRealtime()
+                val separators = MangaPanelGroupingPolicy.separators(bitmap.width, bitmap.height, pixels)
+                separators to InferenceTiming.elapsedMs(scanStartedAt, SystemClock.elapsedRealtime())
+            }
+        } else {
+            null
+        }
         try {
-            runFull(this, bitmap, settings, shapeAwareFrameDecision, boxDetection)
+            runFull(
+                this,
+                bitmap,
+                settings,
+                shapeAwareFrameDecision,
+                boxDetection,
+                framePixelsDeferred,
+                panelSeparatorsDeferred,
+            )
         } finally {
-            // Early returns must not leave the detector running against a bitmap the caller may recycle.
+            // Early returns must not leave background jobs running against a bitmap the caller may recycle.
             boxDetection?.cancel()
+            panelSeparatorsDeferred?.cancel()
+            framePixelsDeferred?.cancel()
         }
     }
 
@@ -704,6 +838,8 @@ class MangaOcrEngine @Inject constructor(
         settings: com.gameocr.app.data.Settings,
         shapeAwareFrameDecision: MangaShapeAwareFramePolicy.Decision,
         boxDetection: Deferred<MangaBubbleDetectionDebugEngine.Output?>?,
+        framePixelsDeferred: Deferred<IntArray>?,
+        panelSeparatorsDeferred: Deferred<Pair<List<MangaPanelGroupingPolicy.Separator>, Long>>?,
     ): List<TextBlock> {
         val startedAt = SystemClock.elapsedRealtime()
         val runtimeStart = captureInferenceRuntimeSnapshot(
@@ -787,18 +923,18 @@ class MangaOcrEngine @Inject constructor(
         var shapeAwareReport: MangaMaskDebugReport? = null
         // Includes any wait for the concurrent bubble detector that outlasted DBNet.
         val shapeStartedAt = SystemClock.elapsedRealtime()
-        var panelSeparators: Deferred<List<MangaPanelGroupingPolicy.Separator>>? = null
+        var panelSeparators: Deferred<Pair<List<MangaPanelGroupingPolicy.Separator>, Long>>? = null
         var panelScanMs = 0L
         if (shapeAwareFrameDecision.analyzeFrame && probabilityMask != null) {
-            // Panel separators depend only on pixels, so scan them while the shape masks build.
-            val framePixels = IntArray(bitmap.width * bitmap.height).also {
-                bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-            }
-            panelSeparators = runScope.async(Dispatchers.Default) {
-                val scanStartedAt = SystemClock.elapsedRealtime()
-                MangaPanelGroupingPolicy.separators(bitmap.width, bitmap.height, framePixels).also {
-                    panelScanMs = InferenceTiming.elapsedMs(scanStartedAt, SystemClock.elapsedRealtime())
+            val resolvedBoxDetection = boxDetection?.await()
+            val framePixels = framePixelsDeferred?.await()
+                ?: IntArray(bitmap.width * bitmap.height).also {
+                    bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
                 }
+            panelSeparators = panelSeparatorsDeferred ?: runScope.async(Dispatchers.Default) {
+                val scanStartedAt = SystemClock.elapsedRealtime()
+                val separators = MangaPanelGroupingPolicy.separators(bitmap.width, bitmap.height, framePixels)
+                separators to InferenceTiming.elapsedMs(scanStartedAt, SystemClock.elapsedRealtime())
             }
             runCatching {
                 dumpMangaMaskDebugSet(
@@ -817,7 +953,11 @@ class MangaOcrEngine @Inject constructor(
                     runBoxDetector = shapeAwareFrameDecision.runBoxDetector,
                     runLegacySegmentation =
                         shapeAwareFrameDecision.runLegacySegmentation,
-                    boxDetectionProvider = boxDetection?.let { deferred -> { deferred.await() } },
+                    boxDetectionProvider = if (boxDetection != null) {
+                        { resolvedBoxDetection }
+                    } else {
+                        null
+                    },
                 )
             }.onSuccess { report ->
                 shapeAwareReport = report
@@ -872,7 +1012,10 @@ class MangaOcrEngine @Inject constructor(
         val panelStartedAt = SystemClock.elapsedRealtime()
         // Only multi-member entries can be split, so without one the separators cannot matter.
         val separators = when {
-            panelSeparators != null -> panelSeparators.await()
+            panelSeparators != null -> panelSeparators.await().let { (seps, scanMs) ->
+                panelScanMs = scanMs
+                seps
+            }
             textEvidenceResult.entries.none { it.bubble.memberIndices.size > 1 } -> emptyList()
             else -> {
                 val scanStartedAt = SystemClock.elapsedRealtime()
@@ -971,9 +1114,23 @@ class MangaOcrEngine @Inject constructor(
         val ocrBatchSize = MangaOcrBatchPolicy.effectiveBatchSize(
             BuildConfig.MANGA_OCR_BATCH_SIZE,
         )
-        for (planChunk in cropPlans.withIndex().chunked(ocrBatchSize)) {
-            coroutineContext.ensureActive()
-            val croppedPlans = planChunk.mapNotNull { indexedPlan ->
+        val gpuEncoder = if (settings.paddleOcrAccelerator == PaddleOcrAccelerator.GPU) {
+            liteRtEncoder
+        } else {
+            null
+        }
+        val planChunks = cropPlans.withIndex().chunked(ocrBatchSize)
+        data class PendingGpuBatch(
+            val croppedPlans: List<MangaCropInput>,
+            val prepared: PreparedLiteRtMangaEncoderInput,
+            val future: java.util.concurrent.Future<LiteRtMangaEncoderOutput>,
+            val startedAtMs: Long,
+            val startedAtNs: Long,
+        )
+        fun submitGpuChunk(chunkIndex: Int): PendingGpuBatch? {
+            val enc = gpuEncoder ?: return null
+            if (chunkIndex >= planChunks.size) return null
+            val cropped = planChunks[chunkIndex].mapNotNull { indexedPlan ->
                 val crop = cropBubble(bitmap, indexedPlan.value.bubble.rect) ?: return@mapNotNull null
                 MangaCropInput(
                     planIndex = indexedPlan.index,
@@ -981,51 +1138,116 @@ class MangaOcrEngine @Inject constructor(
                     crop = crop,
                 )
             }
-            if (croppedPlans.isEmpty()) continue
-            val batchStartedAt = SystemClock.elapsedRealtime()
-            val recognitions = try {
-                traceSection(
-                    MangaOcrTracePolicy.sectionName(
-                        MangaOcrTraceStage.BUBBLE,
-                        croppedPlans.first().planIndex,
-                    )
-                ) {
-                    recognizeBubbleBatch(
-                        crops = croppedPlans.map(MangaCropInput::crop),
-                        bubbleIndices = croppedPlans.map(MangaCropInput::planIndex),
-                    )
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
+            if (cropped.isEmpty()) return null
+            val startedAtMs = SystemClock.elapsedRealtime()
+            val startedAtNs = SystemClock.elapsedRealtimeNanos()
+            return try {
+                val prepared = enc.prepare(cropped.map(MangaCropInput::crop))
+                val future = enc.submit(prepared)
+                PendingGpuBatch(cropped, prepared, future, startedAtMs, startedAtNs)
             } catch (failure: Throwable) {
-                Timber.w(
-                    failure,
-                    "MangaOcr batch failed size=%d; falling back to single-crop inference",
-                    croppedPlans.size,
-                )
-                croppedPlans.map { input ->
-                    coroutineContext.ensureActive()
+                cropped.forEach { it.crop.recycle() }
+                Timber.w(failure, "LiteRT GPU ViT encoder submit failed; falling back to ONNX CPU")
+                null
+            }
+        }
+
+        var nextPendingGpu: PendingGpuBatch? = if (gpuEncoder != null && planChunks.isNotEmpty()) {
+            submitGpuChunk(0)
+        } else {
+            null
+        }
+        try {
+            for (chunkIndex in planChunks.indices) {
+                coroutineContext.ensureActive()
+                val currentPending = nextPendingGpu
+                nextPendingGpu = null
+                val croppedPlans: List<MangaCropInput>
+                var precomputedEncoderRun: MangaEncoderRun? = null
+                val batchStartedAt = SystemClock.elapsedRealtime()
+                if (currentPending != null) {
+                    croppedPlans = currentPending.croppedPlans
+                    val ortEnv = env
+                    if (ortEnv != null) {
+                        precomputedEncoderRun = try {
+                            val gpuOut = LiteRtMangaEncoder.awaitFuture(currentPending.future)
+                            wrapLiteRtEncoderOutput(
+                                environment = ortEnv,
+                                prepared = currentPending.prepared,
+                                output = gpuOut,
+                                totalStartedAtMs = currentPending.startedAtMs,
+                                totalStartedAtNs = currentPending.startedAtNs,
+                            )
+                        } catch (failure: Throwable) {
+                            Timber.w(failure, "LiteRT GPU ViT encoder execution failed; falling back to ONNX CPU")
+                            null
+                        }
+                    }
+                    // Overlap next chunk's GPU ViT encoding with this chunk's CPU decoding.
+                    if (precomputedEncoderRun != null && chunkIndex + 1 < planChunks.size) {
+                        nextPendingGpu = submitGpuChunk(chunkIndex + 1)
+                    }
+                } else {
+                    croppedPlans = planChunks[chunkIndex].mapNotNull { indexedPlan ->
+                        val crop = cropBubble(bitmap, indexedPlan.value.bubble.rect) ?: return@mapNotNull null
+                        MangaCropInput(
+                            planIndex = indexedPlan.index,
+                            plan = indexedPlan.value,
+                            crop = crop,
+                        )
+                    }
+                }
+                if (croppedPlans.isEmpty()) {
+                    precomputedEncoderRun?.close()
+                    continue
+                }
+                val recognitions = try {
                     traceSection(
                         MangaOcrTracePolicy.sectionName(
                             MangaOcrTraceStage.BUBBLE,
-                            input.planIndex,
+                            croppedPlans.first().planIndex,
                         )
                     ) {
-                        recognizeBubble(input.crop, input.planIndex)
+                        recognizeBubbleBatch(
+                            crops = croppedPlans.map(MangaCropInput::crop),
+                            bubbleIndices = croppedPlans.map(MangaCropInput::planIndex),
+                            precomputedEncoderRun = precomputedEncoderRun,
+                        )
                     }
+                } catch (cancelled: CancellationException) {
+                    runCatching { precomputedEncoderRun?.close() }
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    runCatching { precomputedEncoderRun?.close() }
+                    Timber.w(
+                        failure,
+                        "MangaOcr batch failed size=%d; falling back to single-crop inference",
+                        croppedPlans.size,
+                    )
+                    croppedPlans.map { input ->
+                        coroutineContext.ensureActive()
+                        traceSection(
+                            MangaOcrTracePolicy.sectionName(
+                                MangaOcrTraceStage.BUBBLE,
+                                input.planIndex,
+                            )
+                        ) {
+                            recognizeBubble(input.crop, input.planIndex)
+                        }
+                    }
+                } finally {
+                    croppedPlans.forEach { input -> input.crop.recycle() }
                 }
-            } finally {
-                croppedPlans.forEach { input -> input.crop.recycle() }
-            }
-            check(recognitions.size == croppedPlans.size) {
-                "Manga OCR batch result mismatch: inputs=${croppedPlans.size} outputs=${recognitions.size}"
-            }
-            Timber.tag(PERF_TAG).i(
-                "bubbleBatch size=%d totalMs=%d firstPlan=%d",
-                croppedPlans.size,
-                InferenceTiming.elapsedMs(batchStartedAt, SystemClock.elapsedRealtime()),
-                croppedPlans.first().planIndex,
-            )
+                check(recognitions.size == croppedPlans.size) {
+                    "Manga OCR batch result mismatch: inputs=${croppedPlans.size} outputs=${recognitions.size}"
+                }
+                Timber.tag(PERF_TAG).i(
+                    "bubbleBatch size=%d totalMs=%d firstPlan=%d gpuEnc=%s",
+                    croppedPlans.size,
+                    InferenceTiming.elapsedMs(batchStartedAt, SystemClock.elapsedRealtime()),
+                    croppedPlans.first().planIndex,
+                    precomputedEncoderRun != null,
+                )
             for ((input, recognition) in croppedPlans.zip(recognitions)) {
                 val plan = input.plan
                 val bubble = plan.bubble
@@ -1146,6 +1368,12 @@ class MangaOcrEngine @Inject constructor(
                     recognizedConfidenceTotals[plan.sourceBubbleIndex] += recognition.averageTokenConfidence * weight
                     recognizedConfidenceWeights[plan.sourceBubbleIndex] += weight
                 }
+            }
+            }
+        } finally {
+            nextPendingGpu?.let { pending ->
+                runCatching { pending.future.cancel(false) }
+                pending.croppedPlans.forEach { it.crop.recycle() }
             }
         }
 
@@ -1316,6 +1544,50 @@ class MangaOcrEngine @Inject constructor(
         mangaUnclipRatio: Float,
         probabilityMask: MangaProbabilityMaskAccumulator? = null,
     ): List<DBPostprocessor.Quad> {
+        val gpuNeedsSmallInputTiling = paddle.gpuActive &&
+            (paddle.liteRtDetSide ?: LiteRtOcrSizing.DET_INPUT_SIDE) < 960 &&
+            MangaOcrTiling.shouldUseTiles(bitmap.width, bitmap.height)
+        val useTiles = MangaOcrTiling.shouldUseTiles(
+            bitmap.width,
+            bitmap.height,
+            settings.paddleDetectionProfile,
+        ) || gpuNeedsSmallInputTiling
+        if (useTiles && paddle.gpuActive) {
+            try {
+                val (base, tiled) = paddle.detectQuadsTiledLiteRtParts(
+                    bitmap = bitmap,
+                    binThresh = settings.detectorThresholds.binThresh,
+                    scoreThresh = settings.detectorThresholds.boxThresh,
+                    unclipRatio = mangaUnclipRatio,
+                    profile = settings.paddleDetectionProfile,
+                    passPrefix = "manga-",
+                    probabilityMask = probabilityMask,
+                )
+                val bubbleClusterGap = MangaOcrAdvancedSettingsPolicy.effectiveBubbleClusterGap(
+                    settings.bubbleClusterGap
+                )
+                val merged = fuseMangaOcrQuads(
+                    base = base,
+                    tiled = tiled,
+                    anchorGuardGap = bubbleClusterGap,
+                )
+                Timber.i(
+                    "MangaOcr tiled DBNet: base=%d tiled=%d merged=%d supplements=%d tiles=%d bitmap=%dx%d",
+                    base.size,
+                    tiled.size,
+                    merged.size,
+                    (merged.size - dedupePaddleQuads(base).size).coerceAtLeast(0),
+                    MangaOcrTiling.tilesFor(bitmap.width, bitmap.height).size,
+                    bitmap.width,
+                    bitmap.height,
+                )
+                return merged
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Timber.w(error, "MangaOcr pipelined GPU tiled detection failed; falling back")
+            }
+        }
         val base = paddle.detectQuads(
             bitmap,
             binThresh = settings.detectorThresholds.binThresh,
@@ -1324,28 +1596,31 @@ class MangaOcrEngine @Inject constructor(
             profile = settings.paddleDetectionProfile,
             passLabel = "manga-full",
             probabilityMapObserver = probabilityMask?.let { accumulator ->
-                { map, scaleX, scaleY ->
+                { map, scaleX, scaleY, offsetX, offsetY ->
                     accumulator.merge(
                         probabilityMap = map,
                         scaleX = scaleX,
                         scaleY = scaleY,
-                        offsetX = 0,
-                        offsetY = 0,
+                        offsetX = offsetX.roundToInt(),
+                        offsetY = offsetY.roundToInt(),
                         threshold = settings.detectorThresholds.binThresh,
                     )
                 }
             },
         )
-        if (!MangaOcrTiling.shouldUseTiles(
-                bitmap.width,
-                bitmap.height,
-                settings.paddleDetectionProfile,
-            )
-        ) {
+        val useTilesAfterBase = MangaOcrTiling.shouldUseTiles(
+            bitmap.width,
+            bitmap.height,
+            settings.paddleDetectionProfile,
+        ) || (paddle.gpuActive &&
+            (paddle.liteRtDetSide ?: LiteRtOcrSizing.DET_INPUT_SIDE) < 960 &&
+            MangaOcrTiling.shouldUseTiles(bitmap.width, bitmap.height))
+        if (!useTilesAfterBase) {
             Timber.i(
-                "MangaOcr tiling skipped profile=%s enabled=%s bitmap=%dx%d tileSide=%d",
+                "MangaOcr tiling skipped profile=%s enabled=%s gpu=%s bitmap=%dx%d tileSide=%d",
                 settings.paddleDetectionProfile.name,
                 settings.paddleDetectionProfile.enableMangaTiling,
+                paddle.gpuActive,
                 bitmap.width,
                 bitmap.height,
                 MangaOcrTiling.DEFAULT_TILE_SIDE,
@@ -1367,13 +1642,13 @@ class MangaOcrEngine @Inject constructor(
                     profile = settings.paddleDetectionProfile,
                     passLabel = "manga-tile[$tile]",
                     probabilityMapObserver = probabilityMask?.let { accumulator ->
-                        { map, scaleX, scaleY ->
+                        { map, scaleX, scaleY, offsetX, offsetY ->
                             accumulator.merge(
                                 probabilityMap = map,
                                 scaleX = scaleX,
                                 scaleY = scaleY,
-                                offsetX = tile.left,
-                                offsetY = tile.top,
+                                offsetX = tile.left + offsetX.roundToInt(),
+                                offsetY = tile.top + offsetY.roundToInt(),
                                 threshold = settings.detectorThresholds.binThresh,
                             )
                         }
@@ -1462,7 +1737,7 @@ class MangaOcrEngine @Inject constructor(
     )
 
     private class MangaEncoderRun(
-        private val result: OrtSession.Result,
+        private val result: AutoCloseable,
         val hidden: OnnxTensor,
         val timing: MangaEncoderTiming,
     ) : Closeable {
@@ -1543,18 +1818,27 @@ class MangaOcrEngine @Inject constructor(
     private suspend fun recognizeBubble(
         crop: Bitmap,
         bubbleIndex: Int,
+        precomputedEncoderRun: MangaEncoderRun? = null,
     ): BubbleRecognition {
         val e = env ?: return BubbleRecognition("")
         val enc = encSession ?: return BubbleRecognition("")
         val dec = decSession ?: return BubbleRecognition("")
 
-        val encoderRun = traceSection(
+        val encoderRun = precomputedEncoderRun ?: traceSection(
             MangaOcrTracePolicy.sectionName(MangaOcrTraceStage.ENCODER, bubbleIndex)
         ) {
             runEncoderInference(crop, e, enc)
         }
-        draftSession?.let { draft ->
-            return decodeSpeculatively(e, dec, draft, encoderRun, rowCount = 1, firstBubbleIndex = bubbleIndex).single()
+        if (kvDraftDecoder != null || draftSession != null) {
+            return decodeSpeculatively(
+                e = e,
+                reference = dec,
+                draft = draftSession,
+                kvDraft = kvDraftDecoder,
+                encoderRun = encoderRun,
+                rowCount = 1,
+                firstBubbleIndex = bubbleIndex,
+            ).single()
         }
         val decoderRuntimeStart = captureInferenceRuntimeSnapshot(
             includeSystemStats = false,
@@ -1668,25 +1952,34 @@ class MangaOcrEngine @Inject constructor(
     private suspend fun recognizeBubbleBatch(
         crops: List<Bitmap>,
         bubbleIndices: List<Int>,
+        precomputedEncoderRun: MangaEncoderRun? = null,
     ): List<BubbleRecognition> {
         require(crops.isNotEmpty()) { "Manga OCR batch cannot be empty" }
         require(crops.size == bubbleIndices.size) {
             "Manga OCR crop/index mismatch: crops=${crops.size} indices=${bubbleIndices.size}"
         }
         if (crops.size == 1) {
-            return listOf(recognizeBubble(crops.single(), bubbleIndices.single()))
+            return listOf(recognizeBubble(crops.single(), bubbleIndices.single(), precomputedEncoderRun))
         }
 
         val e = env ?: return List(crops.size) { BubbleRecognition("") }
         val enc = encSession ?: return List(crops.size) { BubbleRecognition("") }
         val dec = decSession ?: return List(crops.size) { BubbleRecognition("") }
-        val encoderRun = traceSection(
+        val encoderRun = precomputedEncoderRun ?: traceSection(
             MangaOcrTracePolicy.sectionName(MangaOcrTraceStage.ENCODER, bubbleIndices.first())
         ) {
             runEncoderBatchInference(crops, e, enc)
         }
-        draftSession?.let { draft ->
-            return decodeSpeculatively(e, dec, draft, encoderRun, crops.size, bubbleIndices.first())
+        if (kvDraftDecoder != null || draftSession != null) {
+            return decodeSpeculatively(
+                e = e,
+                reference = dec,
+                draft = draftSession,
+                kvDraft = kvDraftDecoder,
+                encoderRun = encoderRun,
+                rowCount = crops.size,
+                firstBubbleIndex = bubbleIndices.first(),
+            )
         }
         val decoderRuntimeStart = captureInferenceRuntimeSnapshot(
             includeSystemStats = false,
@@ -1965,13 +2258,54 @@ class MangaOcrEngine @Inject constructor(
                         runUs = runUs,
                     )
                     val readStartedAtNs = SystemClock.elapsedRealtimeNanos()
-                    @Suppress("UNCHECKED_CAST")
-                    val logits = result[0].value as Array<Array<FloatArray>>
-                    require(logits.size == rows.size) {
-                        "Manga OCR decoder batch mismatch: expected=${rows.size} actual=${logits.size}"
-                    }
+                    val logits = readSpeculativeLogits(
+                        tensor = result[0] as OnnxTensor,
+                        rowCount = rows.size,
+                        width = width,
+                        lengths = lengths,
+                        lastPositionOnly = isDraft,
+                    )
                     stats.logitsReadUs += InferenceTiming.elapsedUs(readStartedAtNs, SystemClock.elapsedRealtimeNanos())
                     logits
+                }
+            }
+        }
+    }
+
+    /**
+     * Reads decoder logits directly from the native FloatBuffer instead of boxing the entire
+     * `[B, width, vocab]` tensor through JNI (`tensor.value`). For draft steps, only each row's
+     * last active position (`lengths[row] - 1`) is read; earlier positions hold [EMPTY_FLOAT_ARRAY].
+     */
+    private fun readSpeculativeLogits(
+        tensor: OnnxTensor,
+        rowCount: Int,
+        width: Int,
+        lengths: IntArray,
+        lastPositionOnly: Boolean,
+    ): Array<Array<FloatArray>> {
+        val shape = tensor.info.shape
+        if (tensor.info.type != ai.onnxruntime.OnnxJavaType.FLOAT || shape.size != 3) {
+            @Suppress("UNCHECKED_CAST")
+            return tensor.value as Array<Array<FloatArray>>
+        }
+        val vocab = shape[2].toInt()
+        val buffer = tensor.byteBuffer.order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+        return Array(rowCount) { row ->
+            val len = lengths[row]
+            val rowBase = row * width
+            if (lastPositionOnly) {
+                val lastPos = (len - 1).coerceAtLeast(0)
+                val lastLogits = FloatArray(vocab)
+                buffer.position((rowBase + lastPos) * vocab)
+                buffer.get(lastLogits)
+                Array(len) { pos -> if (pos == lastPos) lastLogits else EMPTY_FLOAT_ARRAY }
+            } else {
+                Array(len) { pos ->
+                    FloatArray(vocab).also { dst ->
+                        buffer.position((rowBase + pos) * vocab)
+                        buffer.get(dst)
+                    }
                 }
             }
         }
@@ -1985,7 +2319,8 @@ class MangaOcrEngine @Inject constructor(
     private suspend fun decodeSpeculatively(
         e: OrtEnvironment,
         reference: OrtSession,
-        draft: OrtSession,
+        draft: OrtSession?,
+        kvDraft: MangaKvDraftDecoder?,
         encoderRun: MangaEncoderRun,
         rowCount: Int,
         firstBubbleIndex: Int,
@@ -1996,22 +2331,40 @@ class MangaOcrEngine @Inject constructor(
         )
         val stats = SpeculativeDecodeStats()
         val job = coroutineContext[kotlinx.coroutines.Job]
+        val useKvDraft = kvDraft != null
         val decoded = traceSection(
             MangaOcrTracePolicy.sectionName(MangaOcrTraceStage.DECODER, firstBubbleIndex)
         ) {
             encoderRun.use { encoderOutput ->
                 SpeculativeHiddenRows(e, encoderOutput.hidden, rowCount, stats).use { hidden ->
-                    MangaSpeculativeDecoding(
+                    val speculative = MangaSpeculativeDecoding(
                         maxTokens = MAX_TOKENS,
                         startTokenId = CLS_ID,
                         endTokenId = SEP_ID,
                         calculateConfidence = true,
-                    ).decode(
-                        rowCount = rowCount,
-                        draft = speculativeDecoder(e, draft, hidden, stats, isDraft = true),
-                        reference = speculativeDecoder(e, reference, hidden, stats, isDraft = false),
-                        checkActive = { job?.ensureActive() },
                     )
+                    val refDecoder = speculativeDecoder(e, reference, hidden, stats, isDraft = false)
+                    if (kvDraft != null) {
+                        kvDraft.BatchSession(encoderOutput.hidden, rowCount).use { kvBatch ->
+                            speculative.decode(
+                                rowCount = rowCount,
+                                drafter = kvBatch.asDrafter(),
+                                reference = refDecoder,
+                                checkActive = { job?.ensureActive() },
+                            ).also {
+                                stats.draftRunUs += kvBatch.stats.crossKvRunUs + kvBatch.stats.stepRunUs
+                                stats.hiddenCompactionUs += kvBatch.stats.kvCompactUs
+                                stats.logitsReadUs += kvBatch.stats.logitsArgmaxUs
+                            }
+                        }
+                    } else {
+                        speculative.decode(
+                            rowCount = rowCount,
+                            draft = speculativeDecoder(e, checkNotNull(draft), hidden, stats, isDraft = true),
+                            reference = refDecoder,
+                            checkActive = { job?.ensureActive() },
+                        )
+                    }
                 }
             }
         }
@@ -2058,9 +2411,10 @@ class MangaOcrEngine @Inject constructor(
             stepRun = InferenceDiagnostics.summarizeDecoderSteps(stats.stepRunSamples),
         )
         Timber.tag(PERF_TAG).i(
-            "onnxSpeculative size=%d encoderMs=%d decoderMs=%d draftCalls=%d verifyCalls=%d fallbackCalls=%d " +
+            "onnxSpeculative size=%d kvDraft=%s encoderMs=%d decoderMs=%d draftCalls=%d verifyCalls=%d fallbackCalls=%d " +
                 "fallbackRows=%d draftRunUs=%d referenceRunUs=%d hiddenCompactUs=%d",
             rowCount,
+            useKvDraft,
             encoderRun.timing.totalMs,
             decoderTiming.totalMs,
             decoded.draftCalls,
@@ -2310,6 +2664,57 @@ class MangaOcrEngine @Inject constructor(
                 hiddenFloats = hiddenFloats,
             ),
         )
+    }
+
+    private fun wrapLiteRtEncoderOutput(
+        environment: OrtEnvironment,
+        prepared: PreparedLiteRtMangaEncoderInput,
+        output: LiteRtMangaEncoderOutput,
+        totalStartedAtMs: Long,
+        totalStartedAtNs: Long,
+    ): MangaEncoderRun {
+        val lease = directBufferPool.acquireFloat(output.hidden.size)
+        try {
+            val buffer = lease.buffer
+            buffer.put(output.hidden)
+            buffer.flip()
+            val tensor = OnnxTensor.createTensor(
+                environment,
+                buffer,
+                longArrayOf(
+                    output.batchSize.toLong(),
+                    LiteRtMangaEncoder.SEQ_LEN.toLong(),
+                    LiteRtMangaEncoder.HIDDEN_DIM.toLong(),
+                ),
+            )
+            val totalUs = InferenceTiming.elapsedUs(totalStartedAtNs, SystemClock.elapsedRealtimeNanos())
+            val totalMs = InferenceTiming.elapsedMs(totalStartedAtMs, SystemClock.elapsedRealtime())
+            return MangaEncoderRun(
+                result = AutoCloseable {
+                    runCatching { tensor.close() }
+                    lease.close()
+                },
+                hidden = tensor,
+                timing = MangaEncoderTiming(
+                    totalMs = totalMs,
+                    totalUs = totalUs,
+                    preprocessUs = prepared.preprocessUs,
+                    scaleUs = prepared.scaleUs,
+                    grayUs = prepared.grayUs,
+                    pixelReadUs = prepared.pixelReadUs,
+                    nchwUs = prepared.nhwcUs,
+                    runUs = output.runUs,
+                    inputFloats = prepared.nhwc.size,
+                    inputDirect = true,
+                    inputBufferReused = lease.reused,
+                    inputBufferCapacityFloats = lease.capacityElements,
+                    hiddenFloats = output.hidden.size,
+                ),
+            )
+        } catch (failure: Throwable) {
+            lease.close()
+            throw failure
+        }
     }
 
     private fun runDecoderStep(
@@ -2833,16 +3238,29 @@ class MangaOcrEngine @Inject constructor(
         runCatching { encSession?.close() }
         runCatching { decSession?.close() }
         runCatching { draftSession?.close() }
+        runCatching { kvCrossSession?.close() }
+        runCatching { kvStepSession?.close() }
+        runCatching { liteRtEncoder?.close() }
         runCatching { encSessionOptions?.close() }
         runCatching { decSessionOptions?.close() }
         runCatching { draftSessionOptions?.close() }
+        runCatching { kvCrossSessionOptions?.close() }
+        runCatching { kvStepSessionOptions?.close() }
         encSession = null
         decSession = null
         draftSession = null
+        kvDraftDecoder = null
+        kvCrossSession = null
+        kvStepSession = null
+        liteRtEncoder = null
         encSessionOptions = null
         decSessionOptions = null
         draftSessionOptions = null
+        kvCrossSessionOptions = null
+        kvStepSessionOptions = null
         draftLoadStamp = null
+        kvDraftLoadStamp = null
+        liteRtEncoderLoadStamp = null
         inferenceWarmupCompleted = false
         directBufferPool.clear()
         // env 是 ORT 全局单例，不在这里关；与 PaddleOcrEngine.close() 行为一致
@@ -2872,6 +3290,7 @@ class MangaOcrEngine @Inject constructor(
         const val MAX_TOKENS = 48
 
         const val CLUSTER_GAP_PX = 18
+        private val EMPTY_FLOAT_ARRAY = FloatArray(0)
     }
 }
 

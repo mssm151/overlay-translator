@@ -184,6 +184,11 @@ data class Settings(
     val tencentOcrLanguage: TencentOcrLanguage = TencentOcrLanguage.AUTO,
     val paddleModelVersion: PaddleModelVersion = PaddleModelVersion.V5_MOBILE,
     val paddleDetectionProfile: PaddleDetectionProfile = PaddleDetectionProfile.FAST,
+    /**
+     * OCR 推理加速：CPU 走现有的 ONNX Runtime；GPU 走 PP-OCRv6 small 的 LiteRT FP32 模型。
+     * GPU 仅对 [PaddleModelVersion.V6_SMALL] 生效，其余版本/未下载 GPU 模型时自动回退 CPU。
+     */
+    val paddleOcrAccelerator: PaddleOcrAccelerator = PaddleOcrAccelerator.CPU,
     val paddleModelMirrorUrl: String = "",
     /**
      * manga-ocr 模型下载镜像 URL（可选）。l0wgear/manga-ocr-2025-onnx 没有公开 hf-mirror 代理
@@ -1272,6 +1277,16 @@ enum class PaddleDetectionProfile(
 }
 
 /**
+ * PaddleOCR 推理设备。GPU 使用 LiteRT 的 GPU delegate，仅在 PP-OCRv6 small 上有对应模型；
+ * 其他版本或 GPU 模型未安装时，[com.gameocr.app.ocr.PaddleOcrEngine] 会自动使用 CPU。
+ */
+@Serializable
+enum class PaddleOcrAccelerator {
+    CPU,
+    GPU,
+}
+
+/**
  * PaddleOCR 模型版本。支持多版本切换：v5 mobile（当前默认）和 v6 tiny（更轻量、更快）。
  * 每个版本的模型文件存在独立子目录（[PaddleModelInstaller.modelsDir] / [dirName]），
  * 切版本时不需要删另一个版本的模型。
@@ -1341,6 +1356,15 @@ enum class PaddleModelVersion(
         R.string.paddle_version_v6_full_languages,
         true,
         "v6medium"
+    ),
+    /** Kellenok PP-OCRv6 manga 微调：tiny det + small rec，日漫气泡/竖排专精，字典 19053 字。 */
+    V6_MANGA(
+        R.string.paddle_version_v6_manga,
+        R.string.paddle_version_v6_manga_desc,
+        1,
+        R.string.paddle_version_v6_manga_languages,
+        true,
+        "v6manga"
     );
 }
 
@@ -1353,7 +1377,11 @@ object MangaOcrModelPolicy {
         requestedVersion: PaddleModelVersion,
     ): PaddleModelVersion =
         if (ocrEngine == OcrEngineKind.MANGA_OCR_JA) {
-            recommendedDetectorVersion
+            if (requestedVersion == PaddleModelVersion.V6_MANGA) {
+                PaddleModelVersion.V6_MANGA
+            } else {
+                recommendedDetectorVersion
+            }
         } else {
             requestedVersion
         }
@@ -1794,6 +1822,8 @@ val PaddleModelVersion.officialDetectionThresholds: PaddleDetectionThresholds
         PaddleModelVersion.V6_TINY -> PaddleDetectionThresholds(0.2f, 0.4f, 1.4f)
         PaddleModelVersion.V6_SMALL,
         PaddleModelVersion.V6_MEDIUM -> PaddleDetectionThresholds(0.2f, 0.45f, 1.4f)
+        // Kellenok/PP-OCRv6_manga 的 PostProcess：thresh 0.15 / box 0.25 / unclip 1.4。
+        PaddleModelVersion.V6_MANGA -> PaddleDetectionThresholds(0.15f, 0.25f, 1.4f)
     }
 
 /** User overrides where set, otherwise the official values of [detectorVersion]. */

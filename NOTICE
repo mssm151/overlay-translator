@@ -59,6 +59,9 @@ Apache License 2.0
   speech recognition
   https://github.com/k2-fsa/sherpa-onnx
   https://github.com/k2-fsa/sherpa-onnx/blob/v1.13.8/LICENSE
+- Google LiteRT 2.2.0 (com.google.ai.edge.litert:litert), used for optional
+  GPU acceleration of PP-OCRv6 small text detection and recognition
+  https://github.com/google-ai-edge/LiteRT
 
 The complete Apache License 2.0 text is provided with this application in
 apache_license_2_0.txt and at:
@@ -155,6 +158,18 @@ Optional model downloads
 
 The model weights below are not embedded in the APK. They are downloaded only
 after a user selects the corresponding model. Their upstream terms still apply
+
+LiteRT Community PP-OCRv6 Small models (LiteRT GPU acceleration option):
+these files are fetched from litert-community/PP-OCRv6-Small-LiteRT on Hugging
+Face under the Apache License 2.0. Copyright (c) PaddlePaddle Authors. All
+Rights Reserved.
+
+- ppocrv6_small_det_640_fp32.tflite
+- ppocrv6_small_rec_320_fp32.tflite
+- ppocrv6_small_rec_640_fp32.tflite
+- ppocrv6_small_rec_960_fp32.tflite
+- characters.json
+  https://huggingface.co/litert-community/PP-OCRv6-Small-LiteRT
 to downloading, using, modifying and redistributing those weights.
 
 - Index-Translate-2B-GGUF (IndexTeam): Apache License 2.0.
@@ -202,6 +217,11 @@ to downloading, using, modifying and redistributing those weights.
   https://creativecommons.org/licenses/by-nc-sa/4.0/
 - PaddleOCR v6 models are published by PaddlePaddle under Apache License 2.0.
   https://huggingface.co/collections/PaddlePaddle/pp-ocrv6
+- PP-OCRv6 manga (Kellenok/PP-OCRv6_manga) is a Japanese manga fine-tune of
+  PP-OCRv6 tiny detection and small recognition weights published under the
+  Apache License 2.0. Copyright (c) PaddlePaddle Authors and the repository
+  author. All Rights Reserved.
+  https://huggingface.co/Kellenok/PP-OCRv6_manga
 - PaddleOCR v5 mobile detection and recognition ONNX models are downloaded
   from PaddlePaddle's official repositories under Apache License 2.0:
   https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx

@@ -121,6 +121,8 @@ object OcrLanguageCapability {
                 PaddleModelVersion.V6_TINY -> code in PADDLE_V6_BASE_LANGS
                 PaddleModelVersion.V6_SMALL,
                 PaddleModelVersion.V6_MEDIUM -> code in PADDLE_V6_AI_STUDIO_LANGS
+                // 日漫微调模型只针对日文排版训练；字典虽含部分拉丁字符，不作为通用识别能力。
+                PaddleModelVersion.V6_MANGA -> code == "ja"
             }
             OcrEngineKind.PADDLE_AI_STUDIO -> code in PADDLE_V6_AI_STUDIO_LANGS
             OcrEngineKind.BAIDU -> baiduSupports(baiduEndpoint, baiduLanguage, code)

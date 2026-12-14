@@ -79,3 +79,8 @@
 
 # sherpa-onnx: native code reads config fields and calls constructors by name through JNI.
 -keep class com.k2fsa.sherpa.onnx.** { *; }
+
+# LiteRT: liblitert_jni.so looks up TensorType / ElementType / CompiledModel classes by name via JNI FindClass.
+-keep class com.google.ai.edge.litert.** { *; }
+-keep interface com.google.ai.edge.litert.** { *; }
+-dontwarn com.google.ai.edge.litert.**

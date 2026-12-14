@@ -133,18 +133,50 @@ internal object MangaBubbleDetectionDebugEngine {
         runCatching { session?.close() }
         session = null
         loadedModelStamp = null
+        // Match detected performance (big/prime) core count so big.LITTLE SoCs keep RT-DETR on
+        // fast cores without OpenMP barrier stalls on slow LITTLE cores.
+        val threads = CpuThreadPolicy.performanceCoreThreads()
+        val optFile = File(
+            model.parentFile,
+            "${model.nameWithoutExtension}.opt-v1-t$threads-${model.length()}-${model.lastModified()}.onnx",
+        )
+        val useCachedOpt = optFile.isFile && optFile.length() > 0L
         val options = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(
-                CpuThreadPolicy.select(CpuThreadPolicy.availableProcessors())
-            )
+            setIntraOpNumThreads(threads)
             setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
             setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+            if (useCachedOpt) {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+            } else {
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setOptimizedModelFilePath(optFile.absolutePath)
+            }
         }
         return try {
-            OrtEnvironment.getEnvironment().createSession(model.absolutePath, options).also {
+            val targetPath = if (useCachedOpt) optFile.absolutePath else model.absolutePath
+            OrtEnvironment.getEnvironment().createSession(targetPath, options).also {
                 session = it
                 loadedModelStamp = stamp
+            }
+        } catch (t: Throwable) {
+            if (useCachedOpt) {
+                runCatching { optFile.delete() }
+                val fallbackOptions = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(threads)
+                    setInterOpNumThreads(1)
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                    setExecutionMode(OrtSession.SessionOptions.ExecutionMode.SEQUENTIAL)
+                }
+                try {
+                    OrtEnvironment.getEnvironment().createSession(model.absolutePath, fallbackOptions).also {
+                        session = it
+                        loadedModelStamp = stamp
+                    }
+                } finally {
+                    fallbackOptions.close()
+                }
+            } else {
+                throw t
             }
         } finally {
             options.close()

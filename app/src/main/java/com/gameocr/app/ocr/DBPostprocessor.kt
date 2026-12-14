@@ -61,39 +61,81 @@ object DBPostprocessor {
         minSide: Int = 3,
         retainSupport: Boolean = false,
         columnCutValidator: ((Float, Int, Int) -> Boolean)? = null,
+        roiLeft: Int = 0,
+        roiTop: Int = 0,
+        roiRight: Int = -1,
+        roiBottom: Int = -1,
     ): List<Quad> {
         val h = probMap.size
+        if (h == 0) return emptyList()
         val w = probMap[0].size
-        val visited = Array(h) { BooleanArray(w) }
+        if (w == 0) return emptyList()
+        val xMin = roiLeft.coerceIn(0, w)
+        val yMin = roiTop.coerceIn(0, h)
+        val xMax = if (roiRight < 0) w else roiRight.coerceIn(xMin, w)
+        val yMax = if (roiBottom < 0) h else roiBottom.coerceIn(yMin, h)
+        val visited = BooleanArray(h * w)
         val result = mutableListOf<Quad>()
         val splitIndices = mutableSetOf<Int>()
 
-        for (y0 in 0 until h) {
-            for (x0 in 0 until w) {
-                if (visited[y0][x0] || probMap[y0][x0] < binThresh) continue
-                val component = mutableListOf<IntPoint>()
-                val boundary = mutableListOf<IntPoint>()
-                val stack = ArrayDeque<IntArray>()
-                stack.addLast(intArrayOf(x0, y0))
-                visited[y0][x0] = true
-                while (stack.isNotEmpty()) {
-                    val (cx, cy) = stack.removeLast()
-                    component.add(IntPoint(cx, cy))
+        // Reusable primitive buffers eliminate tens of thousands of boxed IntPoint / IntArray(2)
+        // allocations per frame during 8-connected flood fill.
+        var stack = IntArray(256)
+        var compPixels = IntArray(256)
+        var boundPixels = IntArray(128)
+
+        for (y0 in yMin until yMax) {
+            val row0 = probMap[y0]
+            val rowBase0 = y0 * w
+            for (x0 in xMin until xMax) {
+                val startIdx = rowBase0 + x0
+                if (visited[startIdx] || row0[x0] < binThresh) continue
+                var stackTop = 0
+                var compSize = 0
+                var boundSize = 0
+                stack[stackTop++] = startIdx
+                visited[startIdx] = true
+                while (stackTop > 0) {
+                    val idx = stack[--stackTop]
+                    val cy = idx / w
+                    val cx = idx - cy * w
+                    if (compSize == compPixels.size) compPixels = compPixels.copyOf(compPixels.size * 2)
+                    compPixels[compSize++] = idx
                     // 该点 8-邻接里有任何超出 binThresh 的"边界（与背景接触）"点，则记入 boundary
                     var isBoundary = false
-                    for ((dx, dy) in NEIGHBORS_8) {
-                        val nx = cx + dx; val ny = cy + dy
-                        if (nx !in 0 until w || ny !in 0 until h) { isBoundary = true; continue }
-                        if (probMap[ny][nx] < binThresh) { isBoundary = true; continue }
-                        if (!visited[ny][nx]) {
-                            visited[ny][nx] = true
-                            stack.addLast(intArrayOf(nx, ny))
+                    for (n in 0 until 8) {
+                        val nx = cx + NEIGHBOR_DX[n]
+                        val ny = cy + NEIGHBOR_DY[n]
+                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) {
+                            isBoundary = true
+                            continue
+                        }
+                        if (probMap[ny][nx] < binThresh) {
+                            isBoundary = true
+                            continue
+                        }
+                        val nIdx = ny * w + nx
+                        if (!visited[nIdx]) {
+                            visited[nIdx] = true
+                            if (stackTop == stack.size) stack = stack.copyOf(stack.size * 2)
+                            stack[stackTop++] = nIdx
                         }
                     }
-                    if (isBoundary) boundary.add(IntPoint(cx, cy))
+                    if (isBoundary) {
+                        if (boundSize == boundPixels.size) boundPixels = boundPixels.copyOf(boundPixels.size * 2)
+                        boundPixels[boundSize++] = idx
+                    }
                 }
-                if (component.size < 16) continue
-                val hull = convexHull(if (boundary.isNotEmpty()) boundary else component)
+                if (compSize < 16) continue
+                val hullSourceCount = if (boundSize > 0) boundSize else compSize
+                val hullSourceBuf = if (boundSize > 0) boundPixels else compPixels
+                val hullPts = ArrayList<IntPoint>(hullSourceCount)
+                for (i in 0 until hullSourceCount) {
+                    val pIdx = hullSourceBuf[i]
+                    val py = pIdx / w
+                    hullPts.add(IntPoint(pIdx - py * w, py))
+                }
+                val hull = convexHullUnique(hullPts)
                 if (hull.size < 3) continue
                 val quad = minAreaRect(hull) ?: continue
                 val side = minOf(quad.width, quad.height)
@@ -103,7 +145,7 @@ object DBPostprocessor {
                 val partition = if (columnCutValidator != null &&
                     kotlin.math.abs(quad.p1.y - quad.p0.y) < quad.width * 0.1f
                 ) PaddleTextColumnSplitPolicy.split(
-                    probMap, component.map { it.y * w + it.x }.toIntArray(), binThresh, columnCutValidator,
+                    probMap, compPixels.copyOf(compSize), binThresh, columnCutValidator,
                 ) else null
                 val childSupports = partition?.members?.map { pixels ->
                     minAreaRect(convexHull(pixels.map { IntPoint(it % w, it / w) }))
@@ -183,9 +225,14 @@ object DBPostprocessor {
     /** Andrew monotone chain 凸包，返回逆时针顺序点集。 */
     private fun convexHull(pts: List<IntPoint>): List<IntPoint> {
         if (pts.size <= 2) return pts
-        val sorted = pts.distinct().sortedWith(compareBy({ it.x }, { it.y }))
+        return convexHullUnique(pts.distinct())
+    }
+
+    private fun convexHullUnique(pts: List<IntPoint>): List<IntPoint> {
+        if (pts.size <= 2) return pts
+        val sorted = pts.sortedWith(compareBy({ it.x }, { it.y }))
         if (sorted.size <= 2) return sorted
-        val hull = mutableListOf<IntPoint>()
+        val hull = ArrayList<IntPoint>(sorted.size.coerceAtMost(64))
         // 下半
         for (p in sorted) {
             while (hull.size >= 2 && cross(hull[hull.size - 2], hull[hull.size - 1], p) <= 0) {
@@ -269,7 +316,7 @@ object DBPostprocessor {
         return Quad(leftPair[0], rightPair[0], rightPair[1], leftPair[1])
     }
 
-    /** prob_map 内 quad 多边形内的像素平均概率（用扫描线快速做）。 */
+    /** prob_map 内 quad 多边形内的像素平均概率（按行求交点区间，避免逐像素射线法）。 */
     private fun boxScore(probMap: Array<FloatArray>, quad: Quad): Float {
         val bounds = quad.axisAlignedBounds()
         val h = probMap.size; val w = probMap[0].size
@@ -278,31 +325,46 @@ object DBPostprocessor {
         val x1 = bounds[2].coerceAtMost(w - 1)
         val y1 = bounds[3].coerceAtMost(h - 1)
         if (x1 <= x0 || y1 <= y0) return 0f
+        val px0 = quad.p0.x; val py0 = quad.p0.y
+        val px1 = quad.p1.x; val py1 = quad.p1.y
+        val px2 = quad.p2.x; val py2 = quad.p2.y
+        val px3 = quad.p3.x; val py3 = quad.p3.y
+        val xs = FloatArray(4)
         var sum = 0.0
         var count = 0
-        val poly = listOf(quad.p0, quad.p1, quad.p2, quad.p3)
-        for (y in y0..y1) for (x in x0..x1) {
-            if (pointInQuad(x.toFloat() + 0.5f, y.toFloat() + 0.5f, poly)) {
-                sum += probMap[y][x]
-                count++
+        for (y in y0..y1) {
+            val py = y.toFloat() + 0.5f
+            var crossCount = 0
+            if ((py0 > py) != (py3 > py)) xs[crossCount++] = (px3 - px0) * (py - py0) / (py3 - py0 + 1e-9f) + px0
+            if ((py1 > py) != (py0 > py)) xs[crossCount++] = (px0 - px1) * (py - py1) / (py0 - py1 + 1e-9f) + px1
+            if ((py2 > py) != (py1 > py)) xs[crossCount++] = (px1 - px2) * (py - py2) / (py1 - py2 + 1e-9f) + px2
+            if ((py3 > py) != (py2 > py)) xs[crossCount++] = (px2 - px3) * (py - py3) / (py2 - py3 + 1e-9f) + px3
+            if (crossCount < 2) continue
+            // Sort up to 4 crossings (convex quad almost always has 2).
+            for (i in 1 until crossCount) {
+                val key = xs[i]
+                var j = i - 1
+                while (j >= 0 && xs[j] > key) {
+                    xs[j + 1] = xs[j]
+                    j--
+                }
+                xs[j + 1] = key
+            }
+            val row = probMap[y]
+            var k = 0
+            while (k + 1 < crossCount) {
+                // Match original strict inequality `x + 0.5f < cross`:
+                // inside between xs[k] <= x + 0.5f < xs[k + 1].
+                val startX = kotlin.math.ceil((xs[k] - 0.5f).toDouble()).toInt().coerceAtLeast(x0)
+                val endExcl = kotlin.math.ceil((xs[k + 1] - 0.5f).toDouble()).toInt().coerceAtMost(x1 + 1)
+                for (x in startX until endExcl) {
+                    sum += row[x]
+                    count++
+                }
+                k += 2
             }
         }
         return if (count == 0) 0f else (sum / count).toFloat()
-    }
-
-    /** 射线法判断点是否在 4 点多边形内。 */
-    private fun pointInQuad(x: Float, y: Float, poly: List<PointF>): Boolean {
-        var inside = false
-        var j = poly.size - 1
-        for (i in poly.indices) {
-            val xi = poly[i].x; val yi = poly[i].y
-            val xj = poly[j].x; val yj = poly[j].y
-            if (((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-9f) + xi)) {
-                inside = !inside
-            }
-            j = i
-        }
-        return inside
     }
 
     /**
@@ -335,9 +397,6 @@ object DBPostprocessor {
         )
     }
 
-    private val NEIGHBORS_8 = arrayOf(
-        intArrayOf(-1, -1), intArrayOf(0, -1), intArrayOf(1, -1),
-        intArrayOf(-1, 0),                       intArrayOf(1, 0),
-        intArrayOf(-1, 1),  intArrayOf(0, 1),  intArrayOf(1, 1)
-    )
+    private val NEIGHBOR_DX = intArrayOf(-1, 0, 1, -1, 1, -1, 0, 1)
+    private val NEIGHBOR_DY = intArrayOf(-1, -1, -1, 0, 0, 1, 1, 1)
 }

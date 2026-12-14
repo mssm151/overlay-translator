@@ -149,6 +149,7 @@ class SettingsRepository internal constructor(
         val Placement = stringPreferencesKey("overlay_placement")
         val PaddleVersion = stringPreferencesKey("paddle_model_version")
         val PaddleDetectionProfile = stringPreferencesKey("paddle_detection_profile")
+        val PaddleOcrAccelerator = stringPreferencesKey("paddle_ocr_accelerator")
         val PaddleMirror = stringPreferencesKey("paddle_mirror_url")
         val MangaOcrMirror = stringPreferencesKey("manga_ocr_mirror_url")
         val OrientationModelMirror = stringPreferencesKey("orientation_model_mirror_url")
@@ -350,8 +351,21 @@ class SettingsRepository internal constructor(
         Keys.TranslationPresets
     )
 
+    @Volatile private var cachedPrefsSnapshot: Preferences? = null
+    @Volatile private var cachedSettingsSnapshot: Settings? = null
+
     val settings: Flow<Settings> = settingsStore.data
-        .map { prefs -> prefs.toSettings() }
+        .map { prefs ->
+            val cached = cachedSettingsSnapshot
+            if (cached != null && prefs === cachedPrefsSnapshot) {
+                cached
+            } else {
+                prefs.toSettings().also { decoded ->
+                    cachedPrefsSnapshot = prefs
+                    cachedSettingsSnapshot = decoded
+                }
+            }
+        }
         .retryWhen { error, _ ->
             if (error !is SettingsSecretStorageException) false
             else { delay(1_000); true }
@@ -562,6 +576,16 @@ class SettingsRepository internal constructor(
     suspend fun rescaleCaptureRegionIfNeeded(currentW: Int, currentH: Int): CaptureRegion? =
         withContext(Dispatchers.IO) {
             if (currentW <= 0 || currentH <= 0) return@withContext null
+            // Read-only fast path: skip DataStore write transaction when dimensions already match.
+            val currentPrefs = settingsStore.data.first()
+            val currentRegion = currentPrefs[Keys.Region]?.takeIf(String::isNotBlank)?.let {
+                runCatching { json.decodeFromString<CaptureRegion>(it) }.getOrNull()
+            } ?: return@withContext null
+            val currentSavedW = currentPrefs[Keys.RegionSavedW] ?: 0
+            val currentSavedH = currentPrefs[Keys.RegionSavedH] ?: 0
+            if (currentSavedW == currentW && currentSavedH == currentH) {
+                return@withContext currentRegion
+            }
             var result: CaptureRegion? = null
             settingsStore.edit { prefs ->
                 val region = prefs[Keys.Region]?.takeIf(String::isNotBlank)?.let {
@@ -977,6 +1001,7 @@ class SettingsRepository internal constructor(
             prefs[Keys.Placement] = next.overlayPlacement.name
             prefs[Keys.PaddleVersion] = next.paddleModelVersion.name
             prefs[Keys.PaddleDetectionProfile] = next.paddleDetectionProfile.name
+            prefs[Keys.PaddleOcrAccelerator] = next.paddleOcrAccelerator.name
             prefs.putSecure(Keys.PaddleMirror, next.paddleModelMirrorUrl)
             prefs.putSecure(Keys.MangaOcrMirror, next.mangaOcrModelMirrorUrl)
             prefs.putSecure(Keys.OrientationModelMirror, next.orientationModelMirrorUrl)
@@ -1359,6 +1384,9 @@ class SettingsRepository internal constructor(
             paddleDetectionProfile = runCatching {
                 PaddleDetectionProfile.valueOf(this[Keys.PaddleDetectionProfile] ?: "")
             }.getOrDefault(default.paddleDetectionProfile),
+            paddleOcrAccelerator = runCatching {
+                PaddleOcrAccelerator.valueOf(this[Keys.PaddleOcrAccelerator] ?: "")
+            }.getOrDefault(default.paddleOcrAccelerator),
             paddleModelMirrorUrl = secureString(Keys.PaddleMirror, default.paddleModelMirrorUrl),
             mangaOcrModelMirrorUrl = secureString(Keys.MangaOcrMirror, default.mangaOcrModelMirrorUrl),
             orientationModelMirrorUrl = secureString(

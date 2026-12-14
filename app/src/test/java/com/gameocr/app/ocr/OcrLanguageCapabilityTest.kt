@@ -42,6 +42,10 @@ class OcrLanguageCapabilityTest {
             Case("v6 small supports Japanese", PaddleModelVersion.V6_SMALL, "ja", true),
             Case("v6 medium supports Quechua", PaddleModelVersion.V6_MEDIUM, "qu", true),
             Case("v6 models do not support Korean", PaddleModelVersion.V6_MEDIUM, "ko", false),
+            Case("v6 manga supports Japanese", PaddleModelVersion.V6_MANGA, "ja", true),
+            Case("v6 manga supports Japanese region", PaddleModelVersion.V6_MANGA, "ja-JP", true),
+            Case("v6 manga does not claim English pages", PaddleModelVersion.V6_MANGA, "en", false),
+            Case("v6 manga does not claim Chinese pages", PaddleModelVersion.V6_MANGA, "zh-CN", false),
         )
 
         cases.forEach { case ->

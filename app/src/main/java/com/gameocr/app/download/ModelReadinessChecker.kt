@@ -4,6 +4,8 @@ import com.gameocr.app.BuildConfig
 import com.gameocr.app.asr.AsrModelId
 import com.gameocr.app.asr.AsrModelInstaller
 import com.gameocr.app.data.PaddleModelVersion
+import com.gameocr.app.data.PaddleOcrAccelerator
+import com.gameocr.app.data.SettingsRepository
 import com.gameocr.app.llm.LlmModelInstaller
 import com.gameocr.app.llm.LlmModelKind
 import com.gameocr.app.llm.LocalLlmDeviceCapability
@@ -57,6 +59,7 @@ class ModelReadinessChecker @Inject constructor(
     private val llmInstaller: LlmModelInstaller,
     private val localLlmDeviceCapability: LocalLlmDeviceCapability,
     private val asrModelInstaller: AsrModelInstaller,
+    private val settingsRepository: SettingsRepository,
 ) {
     fun check(spec: ModelDownloadSpec): ModelReadiness =
         modelReadinessWithDependencies(spec, ::checkArtifact)
@@ -64,12 +67,19 @@ class ModelReadinessChecker @Inject constructor(
     /** Downloads skip valid files independently even when another required component is missing. */
     fun checkArtifact(spec: ModelDownloadSpec): ModelReadiness = when (spec.type) {
         ModelDownloadType.PADDLE -> {
-            val files = paddleInstaller.checkInstalled(PaddleModelVersion.valueOf(spec.variant))
+            val version = PaddleModelVersion.valueOf(spec.variant)
+            val files = paddleInstaller.checkInstalled(version)
+            // GPU 模型是可选升级：CPU ONNX 已就绪时模型仍算安装完成，但下载不能因此跳过。
+            // checkArtifact 由 WorkManager 的非挂起入口调用，这里同步读取一次 DataStore 快照。
+            val gpuFilesMissing = version == PaddleModelVersion.V6_SMALL &&
+                currentPaddleAccelerator() == PaddleOcrAccelerator.GPU &&
+                paddleInstaller.checkLiteRtInstalled(version) == null
             ModelReadiness(
                 spec = spec,
                 installed = files != null,
                 supported = true,
                 totalBytes = files?.totalBytes ?: 0L,
+                upgradeAvailable = files != null && gpuFilesMissing,
             )
         }
         ModelDownloadType.MANGA_OCR -> {
@@ -111,6 +121,10 @@ class ModelReadinessChecker @Inject constructor(
             )
         }
     }
+
+    private fun currentPaddleAccelerator(): PaddleOcrAccelerator = runCatching {
+        kotlinx.coroutines.runBlocking { settingsRepository.get().paddleOcrAccelerator }
+    }.getOrDefault(PaddleOcrAccelerator.CPU)
 
     fun asr(model: AsrModelId): ModelReadiness = check(ModelDownloadSpec.asr(model))
 
