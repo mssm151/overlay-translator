@@ -1113,8 +1113,21 @@ class SettingsViewModel @Inject constructor(
 
     fun mangaOcrModelReady(): Boolean = mangaOcrModelUiState().ready
 
-    suspend fun downloadMangaOcrModels(onProgress: (String) -> Unit) {
-        downloadModels(listOf(ModelDownloadSpec.mangaOcr()), onProgress)
+    suspend fun downloadMangaOcrModels(
+        detectorVersion: com.gameocr.app.data.PaddleModelVersion? = null,
+        onProgress: (String) -> Unit,
+    ) {
+        val effectiveDetector = com.gameocr.app.data.MangaOcrModelPolicy.effectiveDetectorVersion(
+            com.gameocr.app.data.OcrEngineKind.MANGA_OCR_JA,
+            detectorVersion ?: repo.get().paddleModelVersion,
+        )
+        downloadModels(
+            listOf(
+                ModelDownloadSpec.paddle(effectiveDetector),
+                ModelDownloadSpec.mangaOcr(),
+            ),
+            onProgress,
+        )
     }
 
     fun deleteMangaOcrModels() {

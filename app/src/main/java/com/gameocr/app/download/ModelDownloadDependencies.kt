@@ -13,10 +13,20 @@ object ModelDownloadDependencies {
 
     /** Dependencies precede their consumers; repeated requests never duplicate an artifact. */
     fun expand(specs: List<ModelDownloadSpec>): List<ModelDownloadSpec> {
+        val hasExplicitV6Manga = specs.any {
+            it.type == ModelDownloadType.PADDLE &&
+                it.variant == com.gameocr.app.data.PaddleModelVersion.V6_MANGA.name
+        }
         val ordered = linkedSetOf<ModelDownloadSpec>()
         fun visit(spec: ModelDownloadSpec) {
             if (spec in ordered) return
-            directDependencies(spec).forEach(::visit)
+            directDependencies(spec)
+                .filterNot { dep ->
+                    hasExplicitV6Manga &&
+                        spec.type == ModelDownloadType.MANGA_OCR &&
+                        dep.type == ModelDownloadType.PADDLE
+                }
+                .forEach(::visit)
             ordered += spec
         }
         specs.forEach(::visit)

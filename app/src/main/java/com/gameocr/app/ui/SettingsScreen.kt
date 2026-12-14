@@ -5360,6 +5360,12 @@ fun SettingsScreen(
                 }
 
                 if (ocrEngine == OcrEngineKind.MANGA_OCR_JA) {
+                    val effectiveMangaDetector =
+                        com.gameocr.app.data.MangaOcrModelPolicy.effectiveDetectorVersion(
+                            OcrEngineKind.MANGA_OCR_JA,
+                            paddleModelVersion,
+                        )
+                    val mangaDetectorReady = viewModel.isPaddleInstalled(effectiveMangaDetector)
                     MangaOcrSection(
                         status = statusDuringBackgroundDownload(
                             ModelDownloadSpec.mangaOcr(),
@@ -5367,7 +5373,7 @@ fun SettingsScreen(
                         ),
                         downloading = mangaOcrDownloading || backgroundModelDownloadActive,
                         modelReady = mangaOcrModelReady,
-                        upgradeAvailable = mangaOcrUpgradeAvailable,
+                        upgradeAvailable = mangaOcrUpgradeAvailable || !mangaDetectorReady,
                         accelerator = initialSettings?.paddleOcrAccelerator
                             ?: com.gameocr.app.data.PaddleOcrAccelerator.CPU,
                         detectorVersion = paddleModelVersion,
@@ -5377,18 +5383,20 @@ fun SettingsScreen(
                         },
                         onDetectorVersionChange = { newVer ->
                             paddleModelVersion = newVer
-                            paddleModelReady = false
+                            paddleModelReady = viewModel.isPaddleInstalled(newVer)
                             launchSettingsWrite { viewModel.savePaddleModelVersion(newVer) }
                         },
                         onDownload = {
                             requestModelDownload(context.getString(R.string.settings_manga_ocr_model_name)) {
                                 scope.launch {
                                 mangaOcrDownloading = true
-                                val upgrading = mangaOcrModelReady && mangaOcrUpgradeAvailable
+                                val upgrading = mangaOcrModelReady && (mangaOcrUpgradeAvailable || !mangaDetectorReady)
                                 try {
-                                    viewModel.downloadMangaOcrModels { msg -> mangaOcrStatus = msg }
+                                    viewModel.downloadMangaOcrModels(effectiveMangaDetector) { msg ->
+                                        mangaOcrStatus = msg
+                                    }
                                     refreshMangaOcrModelState()
-                                    refreshPaddleModelState(paddleModelVersion)
+                                    refreshPaddleModelState(effectiveMangaDetector)
                                     // The optional file failing leaves the model usable, so the
                                     // download succeeds; say why the offer is still there.
                                     if (upgrading && mangaOcrUpgradeAvailable) {

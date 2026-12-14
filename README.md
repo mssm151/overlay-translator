@@ -28,6 +28,18 @@
 
 ---
 
+## ⚡ GPU 加速本地 OCR 分支说明（`feat/gpu-local-ocr`）
+
+本分支基于上游 `main` 重点优化了**本地 OCR 推理与非云端全链路性能**，并适配 Android 17 的 16KB 页对齐要求：
+
+- **LiteRT OpenCL GPU 加速**：为 `PP-OCRv6 small`、`PP-OCRv6 manga` 及日漫 `manga-ocr 2025` ViT 编码器接入 LiteRT GPU（FP32 + Shader 持久化缓存），提供 **CPU / GPU（实验）** 开关与气泡检测模型（`PP-OCRv6 small` / `PP-OCRv6 manga`）切换。
+- **日漫 OCR 100% 无损 2.6× 提速**：引入 2 层 **INT4 `MatMulNBits` KV-cache 投机草稿解码器**配合 FP32 校验，单页 8 气泡识别总耗时在骁龙 8+ Gen 1 / 8 Gen 3 上从 ~2023ms 降至 **~728–776ms**，识别文本完全无损一致。
+- **一键下载气泡检测依赖**：在日漫 OCR 设置中点击下载时，会自动连带下载当前选中的气泡检测模型（`PP-OCRv6 small` 或 `PP-OCRv6 manga`）；GPU 版 Release APK 同时内置了对应加速组件，开箱即用。
+- **全链路非云端优化**：按 CPU 性能大核数动态分配推理线程、`DBPostprocessor` 零分配 flood-fill 与扫描线优化、RT-DETR 与掩码/分镜线并发调度优化、术语表内存缓存与 `CaptureService` 免主线程空等。
+- **Android 17 16KB 页对齐 & Release 修复**：`:llama-android` 开启 `ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`（全部 19 个 `.so` 通过 16KB 校验），并补齐 Release R8 下 LiteRT JNI 的 ProGuard 保留规则。
+
+---
+
 ## ✨ 功能
 
 ### 🎯 一句话定位
